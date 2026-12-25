@@ -83,7 +83,7 @@ SECTIONS = {
          "GET /policies/authenticationMethodsPolicy (SSPR section)"),
     16: ("SIGN-IN LOG GROUND TRUTH (ACTUAL MFA USAGE)",
          "Pulls recent sign-in logs to see what authentication methods users actually used, so you can compare policy intent against real-world behavior.",
-         "GET /auditLogs/signIns"),
+         "GET /beta/auditLogs/signIns"),
 }
 
 # ───────────────────────────────────────────────────────────────
@@ -241,7 +241,9 @@ def fetch_all(verbose, skip_signins):
         d["signins"] = []
     else:
         print("  Fetching recent sign-in logs (this may take a moment) ...")
-        d["signins"] = graph("/auditLogs/signIns?$top=500&$orderby=createdDateTime desc", verbose, max_pages=10) or []
+        # Use the beta endpoint for sign-in logs because v1.0 strips MFA-related fields
+        # (authenticationRequirement, authenticationDetails, appliedConditionalAccessPolicies)
+        d["signins"] = graph("https://graph.microsoft.com/beta/auditLogs/signIns?$top=500&$orderby=createdDateTime desc", verbose, max_pages=10) or []
         print(f"  Retrieved {len(d['signins'])} sign-in log entries.")
 
     print(f"\n{C.BLD}[ Phase 1 complete ]{C.RST}\n")
