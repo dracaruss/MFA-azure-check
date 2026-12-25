@@ -8,7 +8,7 @@ Requires: Azure CLI logged in with appropriate Graph API permissions.
 Outputs: single CSV + single TXT report.
 """
 
-VERSION = "1.2.0"
+VERSION = "1.3.0"
 
 import subprocess, json, sys, os, csv, argparse, re
 from datetime import datetime, timezone
@@ -337,11 +337,13 @@ def a03_per_user_mfa(d):
             info = admin_ids.get(uid, {})
             disabled.append(f"{info.get('upn','?')} (state: {state})")
     if disabled:
-        findings.append(Finding(3, "HIGH",
-                                f"{len(disabled)} admin account(s) have per-user MFA set to disabled or unknown. If Conditional Access does not cover them, they have no MFA.",
+        findings.append(Finding(3, "MEDIUM",
+                                f"{len(disabled)} admin account(s) have per-user MFA set to disabled or unknown. "
+                                f"In most modern tenants this is expected because Conditional Access policies handle MFA enforcement instead. "
+                                f"This is only a concern if Conditional Access does not cover these accounts.",
                                 target="; ".join(disabled),
                                 evidence="perUserMfaState != enforced",
-                                rec="Set per-user MFA to 'enforced' for all admin accounts, or confirm Conditional Access covers them."))
+                                rec="Verify that Conditional Access policies require MFA for these admin accounts. If CA covers them, per-user MFA being disabled is expected and not a risk."))
     enforced = [uid for uid, s in per_user.items() if s == "enforced"]
     if enforced:
         findings.append(Finding(3, "INFO", f"{len(enforced)} admin account(s) have per-user MFA explicitly enforced.", evidence="perUserMfaState = enforced"))
@@ -924,57 +926,98 @@ def a16_signin_ground_truth(d):
 # ───────────────────────────────────────────────────────────────
 def compile_conclusions(all_findings, d):
     conclusions = []
-    sevs = {f.sev for f in all_findings}
-    # 1. No MFA registration + No CA enforcement
-    has_no_reg = any(f.sec == 2 and f.sev in ("CRITICAL","HIGH") for f in all_findings)
-    has_no_ca = any(f.sec == 6 and f.sev == "CRITICAL" and "No enabled" in f.finding for f in all_findings)
+
+    # Helpers to pull real evidence from underlying findings
+    def _evidence_for(sec, sev_list=None):
+        parts = []
+        for f in all_findings:
+            if f.sec == sec and (sev_list is None or f.sev in sev_list):
+                chunk = f.finding
+                if f.target:
+                    chunk += f" Affected: {f.target}"
+                if f.evidence:
+                    chunk += f" ({f.evidence})"
+                parts.append(chunk)
+        return " | ".join(parts) if parts else ""
+
+    def _targets_for(sec, sev_list=None):
+        targets = []
+        for f in all_findings:
+            if f.sec == sec and (sev_list is None or f.sev in sev_list) and f.target:
+                targets.append(f.target)
+        return "; ".join(targets) if targets else ""
+
     sd_on = False
     sd = d.get("sec_defaults")
     if sd and sd.get("isEnabled"):
         sd_on = True
+
+    # 1. No MFA registration + No CA enforcement
+    has_no_reg = any(f.sec == 2 and f.sev in ("CRITICAL","HIGH") for f in all_findings)
+    has_no_ca = any(f.sec == 6 and f.sev == "CRITICAL" and "No enabled" in f.finding for f in all_findings)
     if has_no_reg and has_no_ca and not sd_on:
+        ev = f"Section 2: {_evidence_for(2, ('CRITICAL','HIGH'))} || Section 6: {_evidence_for(6, ('CRITICAL',))}"
         conclusions.append(Finding(0, "CRITICAL",
             "COMBINED: Users with no MFA registered (Section 2) AND no Conditional Access policy enforcing MFA (Section 6) AND Security Defaults OFF (Section 1). "
             "These accounts are completely unprotected. An attacker with a stolen password gets full access with no second factor.",
-            evidence="Cross-reference: Sections 1 + 2 + 6",
+            target=_targets_for(2, ("CRITICAL","HIGH")),
+            evidence=ev,
             rec="This is the highest priority fix. Enable Security Defaults or create CA policies and enforce MFA registration."))
 
     # 2. Admin accounts with weak/no MFA + legacy auth open
-    has_weak_admin = any(f.sec == 9 and f.sev in ("CRITICAL","HIGH") for f in all_findings)
+    # Only chain if Section 9 has CONFIRMED weak/missing MFA, not just API failures
+    has_confirmed_weak_admin = any(f.sec == 9 and f.sev in ("CRITICAL","HIGH") and "could not read" not in f.finding.lower() and "cannot be assessed" not in f.finding.lower() for f in all_findings)
+    has_unverified_admin = any(f.sec == 9 and f.sev == "HIGH" and ("could not read" in f.finding.lower() or "cannot be assessed" in f.finding.lower()) for f in all_findings)
     has_legacy_open = any(f.sec == 8 and f.sev == "HIGH" for f in all_findings)
-    if has_weak_admin and has_legacy_open:
+
+    if has_confirmed_weak_admin and has_legacy_open:
+        ev = f"Section 9: {_evidence_for(9, ('CRITICAL','HIGH'))} || Section 8: {_evidence_for(8, ('HIGH',))}"
         conclusions.append(Finding(0, "CRITICAL",
             "COMBINED: Admin accounts with weak or no MFA (Section 9) AND legacy protocols not blocked (Section 8). "
             "An attacker can use a stolen admin password via IMAP or POP3, completely bypassing MFA because those protocols do not support it.",
-            evidence="Cross-reference: Sections 8 + 9",
+            target=_targets_for(9, ("CRITICAL","HIGH")),
+            evidence=ev,
             rec="Block legacy auth immediately and upgrade admin MFA methods to FIDO2 or Authenticator."))
+    elif has_unverified_admin and has_legacy_open:
+        ev = f"Section 9: Admin MFA enrollment could not be verified via the API (AccessDenied on /users/{{id}}/authentication/methods). || Section 8: {_evidence_for(8, ('HIGH',))}"
+        conclusions.append(Finding(0, "HIGH",
+            "COMBINED: Admin account MFA enrollment could not be verified programmatically (Section 9) AND legacy protocols are not blocked (Section 8). "
+            "If any admin account lacks strong MFA, legacy protocols like IMAP and POP3 would allow password-only access. "
+            "Manual verification of admin MFA methods in the Entra admin center is required to confirm or rule out this risk.",
+            target=_targets_for(9, ("HIGH",)),
+            evidence=ev,
+            rec="Verify admin MFA enrollment manually in the Entra admin center, block legacy authentication protocols, and upgrade admin MFA to FIDO2 or Authenticator."))
 
     # 3. No risk-based CA + no sign-in frequency
     has_no_risk = any(f.sec == 10 and f.sev == "MEDIUM" and "sign-in risk" in f.finding for f in all_findings)
     has_no_freq = any(f.sec == 11 and f.sev == "LOW" for f in all_findings)
     if has_no_risk and has_no_freq:
+        ev = f"Section 10: {_evidence_for(10, ('MEDIUM',))} || Section 11: {_evidence_for(11, ('LOW',))}"
         conclusions.append(Finding(0, "MEDIUM",
             "COMBINED: No risk-based Conditional Access triggers (Section 10) AND no session timeout enforcement (Section 11). "
             "Stolen sessions remain valid indefinitely and suspicious logins do not trigger additional verification.",
-            evidence="Cross-reference: Sections 10 + 11",
+            evidence=ev,
             rec="Implement risk-based CA policies (requires P2 license) and add sign-in frequency controls for admin portals."))
 
     # 4. Guest MFA trust + no legacy block
     has_guest_trust = any(f.sec == 12 and f.sev == "MEDIUM" for f in all_findings)
     if has_guest_trust and has_legacy_open:
+        ev = f"Section 12: {_evidence_for(12, ('MEDIUM',))} || Section 8: {_evidence_for(8, ('HIGH',))}"
         conclusions.append(Finding(0, "HIGH",
             "COMBINED: Tenant trusts external MFA claims for guests (Section 12) AND legacy auth not blocked (Section 8). "
             "A guest whose home tenant has weak MFA can access resources, and legacy protocols bypass even that.",
-            evidence="Cross-reference: Sections 8 + 12",
+            evidence=ev,
             rec="Review cross-tenant trust settings and block legacy authentication."))
 
     # 5. Password-only sign-ins observed in logs
     has_password_only = any(f.sec == 16 and f.sev in ("CRITICAL","HIGH","MEDIUM") and "password only" in f.finding.lower() for f in all_findings)
     if has_password_only and has_no_ca:
+        ev = f"Section 16: {_evidence_for(16, ('CRITICAL','HIGH','MEDIUM'))} || Section 6: {_evidence_for(6, ('CRITICAL',))}"
         conclusions.append(Finding(0, "CRITICAL",
             "COMBINED: Sign-in logs confirm users are authenticating with password only (Section 16) AND no CA policies enforce MFA (Section 6). "
             "This is not theoretical. The logs prove MFA is not being used in practice.",
-            evidence="Cross-reference: Sections 6 + 16",
+            target=_targets_for(16, ("CRITICAL","HIGH","MEDIUM")),
+            evidence=ev,
             rec="Immediate action required: enforce MFA through CA policies or Security Defaults."))
 
     return conclusions
