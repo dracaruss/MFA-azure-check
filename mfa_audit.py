@@ -1,12 +1,14 @@
 #!/usr/bin/env python3
 """
 mfa_audit.py  —  Entra ID MFA Configuration Auditor
-Author: Russell (Thrive Offensive Security)
+Author: Russell
 
 Comprehensive MFA audit across 16 check categories.
 Requires: Azure CLI logged in with appropriate Graph API permissions.
 Outputs: single CSV + single TXT report.
 """
+
+VERSION = "1.1.0"
 
 import subprocess, json, sys, os, csv, argparse, re
 from datetime import datetime, timezone
@@ -110,13 +112,12 @@ def graph(endpoint, verbose=False, max_pages=50):
             )
             if r.returncode != 0:
                 err = r.stderr.strip()
-                if verbose:
-                    print(f"  {C.YEL}Warning:{C.RST} {err[:200]}")
+                short = err[:200] if err else "unknown error"
+                print(f"  {C.YEL}Warning: API call failed{C.RST} ({short})")
                 return results if results else None
             data = json.loads(r.stdout)
         except Exception as e:
-            if verbose:
-                print(f"  {C.YEL}Error:{C.RST} {e}")
+            print(f"  {C.YEL}Error:{C.RST} {e}")
             return results if results else None
         if "value" in data:
             results.extend(data["value"])
@@ -137,9 +138,17 @@ def graph_beta(endpoint, verbose=False):
             capture_output=True, text=True, timeout=30
         )
         if r.returncode != 0:
+            err = r.stderr.strip()
+            if verbose:
+                print(f"  {C.YEL}Beta fallback failed:{C.RST} {err[:200]}")
             return None
-        return json.loads(r.stdout)
-    except:
+        data = json.loads(r.stdout)
+        if "value" in data:
+            return data["value"]
+        return data
+    except Exception as e:
+        if verbose:
+            print(f"  {C.YEL}Beta error:{C.RST} {e}")
         return None
 
 # ───────────────────────────────────────────────────────────────
@@ -180,6 +189,11 @@ def fetch_all(verbose, skip_signins):
 
     print("  Fetching security defaults policy ...")
     d["sec_defaults"] = graph("/policies/identitySecurityDefaultsEnforcementPolicy", verbose)
+    if d["sec_defaults"] is None:
+        print(f"  {C.CYN}Retrying via beta endpoint ...{C.RST}")
+        d["sec_defaults"] = graph_beta("/policies/identitySecurityDefaultsEnforcementPolicy", verbose)
+        if d["sec_defaults"]:
+            print(f"  {C.GRN}Retrieved via beta endpoint.{C.RST}")
 
     print("  Fetching user registration details ...")
     d["reg"] = graph("/reports/authenticationMethods/userRegistrationDetails", verbose)
@@ -195,12 +209,27 @@ def fetch_all(verbose, skip_signins):
 
     print("  Fetching authentication methods policy ...")
     d["auth_policy"] = graph("/policies/authenticationMethodsPolicy", verbose)
+    if d["auth_policy"] is None:
+        print(f"  {C.CYN}Retrying via beta endpoint ...{C.RST}")
+        d["auth_policy"] = graph_beta("/policies/authenticationMethodsPolicy", verbose)
+        if d["auth_policy"]:
+            print(f"  {C.GRN}Retrieved via beta endpoint.{C.RST}")
 
     print("  Fetching Authenticator configuration ...")
     d["authenticator_cfg"] = graph("/policies/authenticationMethodsPolicy/authenticationMethodConfigurations/MicrosoftAuthenticator", verbose)
+    if d["authenticator_cfg"] is None:
+        print(f"  {C.CYN}Retrying via beta endpoint ...{C.RST}")
+        d["authenticator_cfg"] = graph_beta("/policies/authenticationMethodsPolicy/authenticationMethodConfigurations/MicrosoftAuthenticator", verbose)
+        if d["authenticator_cfg"]:
+            print(f"  {C.GRN}Retrieved via beta endpoint.{C.RST}")
 
     print("  Fetching Temporary Access Pass configuration ...")
     d["tap_cfg"] = graph("/policies/authenticationMethodsPolicy/authenticationMethodConfigurations/TemporaryAccessPass", verbose)
+    if d["tap_cfg"] is None:
+        print(f"  {C.CYN}Retrying via beta endpoint ...{C.RST}")
+        d["tap_cfg"] = graph_beta("/policies/authenticationMethodsPolicy/authenticationMethodConfigurations/TemporaryAccessPass", verbose)
+        if d["tap_cfg"]:
+            print(f"  {C.GRN}Retrieved via beta endpoint.{C.RST}")
 
     print("  Fetching cross-tenant access policy ...")
     d["cross_tenant"] = graph("/policies/crossTenantAccessPolicy/default", verbose)
@@ -1113,7 +1142,7 @@ def main():
 
     os.makedirs(args.output_dir, exist_ok=True)
 
-    print(f"\n{C.BLD}Entra ID MFA Configuration Auditor{C.RST}")
+    print(f"\n{C.BLD}Entra ID MFA Configuration Auditor v{VERSION}{C.RST}")
     print(f"{'='*40}")
     print(f"Running 16 audit checks against Microsoft Graph API.")
     print(f"All queries are read-only. No changes will be made.\n")
