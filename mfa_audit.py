@@ -89,12 +89,19 @@ SECTIONS = {
 # ───────────────────────────────────────────────────────────────
 # Graph API helpers
 # ───────────────────────────────────────────────────────────────
-def graph(endpoint, verbose=False):
+def graph(endpoint, verbose=False, max_pages=50):
     url = endpoint if endpoint.startswith("http") else f"https://graph.microsoft.com/v1.0{endpoint}"
     results = []
+    page = 0
     while url:
+        page += 1
+        if page > max_pages:
+            print(f"  {C.YEL}Reached {max_pages}-page cap, stopping pagination.{C.RST}")
+            break
         if verbose:
-            print(f"  {C.CYN}GET{C.RST} {url}")
+            print(f"  {C.CYN}GET{C.RST} (page {page}) {url}")
+        elif page > 1:
+            print(f"  ... page {page} ({len(results)} records so far)", end="\r")
         try:
             r = subprocess.run(
                 ["az", "rest", "--method", "GET", "--url", url,
@@ -116,6 +123,8 @@ def graph(endpoint, verbose=False):
             url = data.get("@odata.nextLink")
         else:
             return data  # single-object response
+    if page > 1:
+        print(f"  ... {len(results)} records collected across {page} pages.          ")
     return results
 
 def graph_beta(endpoint, verbose=False):
@@ -231,8 +240,9 @@ def fetch_all(verbose, skip_signins):
         print("  Skipping sign-in logs (--skip-signins flag) ...")
         d["signins"] = []
     else:
-        print("  Fetching recent sign-in logs (last 7 days, up to 500) ...")
-        d["signins"] = graph("/auditLogs/signIns?$top=500&$orderby=createdDateTime desc", verbose) or []
+        print("  Fetching recent sign-in logs (this may take a moment) ...")
+        d["signins"] = graph("/auditLogs/signIns?$top=500&$orderby=createdDateTime desc", verbose, max_pages=10) or []
+        print(f"  Retrieved {len(d['signins'])} sign-in log entries.")
 
     print(f"\n{C.BLD}[ Phase 1 complete ]{C.RST}\n")
     return d
@@ -269,10 +279,10 @@ def a02_user_registration(d):
                             evidence=f"Total users checked: {len(reg)}"))
     if no_mfa:
         sev = "CRITICAL" if len(no_mfa) > 10 else "HIGH"
-        sample = ", ".join(u.get("userPrincipalName","?") for u in no_mfa[:10])
+        all_upns = "; ".join(u.get("userPrincipalName","?") for u in no_mfa)
         findings.append(Finding(2, sev,
                                 f"{len(no_mfa)} user(s) have NO MFA methods registered at all. These accounts rely on password only.",
-                                target=f"First 10: {sample}" if len(no_mfa) > 10 else sample,
+                                target=all_upns,
                                 evidence=f"isMfaRegistered = false for {len(no_mfa)} accounts",
                                 rec="Enroll these users in MFA immediately or enforce registration via Conditional Access."))
     return findings
@@ -292,7 +302,7 @@ def a03_per_user_mfa(d):
     if disabled:
         findings.append(Finding(3, "HIGH",
                                 f"{len(disabled)} admin account(s) have per-user MFA set to disabled or unknown. If Conditional Access does not cover them, they have no MFA.",
-                                target="; ".join(disabled[:10]),
+                                target="; ".join(disabled),
                                 evidence="perUserMfaState != enforced",
                                 rec="Set per-user MFA to 'enforced' for all admin accounts, or confirm Conditional Access covers them."))
     enforced = [uid for uid, s in per_user.items() if s == "enforced"]
@@ -416,7 +426,7 @@ def a07_named_locations(d):
             if len(ip_ranges) > 5:
                 detail += f" (+{len(ip_ranges)-5} more)"
         elif countries:
-            detail = f"Countries: {', '.join(countries[:10])}"
+            detail = f"Countries: {', '.join(countries)}"
         findings.append(Finding(7, "MEDIUM",
                                 f"Trusted location '{name}' may allow users to skip MFA when connecting from these networks or regions.",
                                 target=name, evidence=detail,
@@ -479,13 +489,13 @@ def a09_admin_method_strength(d):
     if no_mfa_admins:
         findings.append(Finding(9, "CRITICAL",
                                 f"{len(no_mfa_admins)} admin account(s) have NO MFA methods registered at all. These accounts are protected by password only.",
-                                target="; ".join(no_mfa_admins[:10]),
+                                target="; ".join(no_mfa_admins),
                                 evidence="No authentication methods other than password found",
                                 rec="Immediately enroll these admin accounts in MFA, preferably FIDO2 or Windows Hello."))
     if weak_admins:
         findings.append(Finding(9, "HIGH",
                                 f"{len(weak_admins)} admin account(s) rely on weak MFA methods only (SMS, email, or voice). These can be bypassed via SIM-swap, email compromise, or social engineering.",
-                                target="; ".join(weak_admins[:10]),
+                                target="; ".join(weak_admins),
                                 evidence="Only WEAK-strength methods registered",
                                 rec="Upgrade these admin accounts to FIDO2 security keys or Windows Hello for Business."))
     good = len(admin_ids) - len(no_mfa_admins) - len(weak_admins)
@@ -607,7 +617,7 @@ def a13_break_glass(d):
     if excluded_from_all:
         findings.append(Finding(13, "HIGH",
                                 f"{len(excluded_from_all)} account(s) are excluded from ALL MFA-enforcing Conditional Access policies. These are either intentional break-glass accounts or policy gaps.",
-                                target=", ".join(excluded_from_all[:10]),
+                                target="; ".join(excluded_from_all),
                                 evidence=f"Excluded from all {len(mfa_policies)} MFA policies",
                                 rec="If these are break-glass accounts, store their credentials in a secure vault with alerting. If not, remove the exclusions."))
     else:
@@ -673,44 +683,80 @@ def a16_signin_ground_truth(d):
     if not signins:
         findings.append(Finding(16, "INFO", "No sign-in logs available to analyze (skipped or no data returned).", evidence="Zero sign-in records."))
         return findings
-    total = len(signins)
+    # Only count successful interactive sign-ins
+    successful = [s for s in signins if (s.get("status") or {}).get("errorCode", -1) == 0]
+    if not successful:
+        findings.append(Finding(16, "INFO", f"{len(signins)} sign-in log entries found but none were successful (errorCode = 0).",
+                                evidence=f"Total entries: {len(signins)}, successful: 0"))
+        return findings
+    total = len(successful)
+    mfa_logins = 0
+    single_factor_logins = 0
+    single_factor_users = defaultdict(int)  # upn -> count
     methods_used = defaultdict(int)
-    no_mfa_logins = 0
     legacy_logins = 0
-    for s in signins:
-        auth_details = s.get("authenticationDetails") or []
-        mfa_detail = s.get("mfaDetail") or {}
-        auth_method = mfa_detail.get("authMethod", "")
-        if auth_method:
-            methods_used[auth_method] += 1
-        else:
-            # check authenticationDetails
-            found_mfa = False
-            for ad in auth_details:
+    legacy_users = set()
+    for s in successful:
+        upn = s.get("userPrincipalName", "unknown")
+        # Primary check: authenticationRequirement is the definitive field
+        auth_req = (s.get("authenticationRequirement") or "").lower()
+        if auth_req == "multifactorauthentication":
+            mfa_logins += 1
+            # Record which MFA method was actually used
+            for ad in (s.get("authenticationDetails") or []):
                 am = ad.get("authenticationMethod", "")
-                if am and am.lower() not in ("password", ""):
+                if am and am.lower() not in ("password", "previously satisfied", ""):
+                    methods_used[am] += 1
+        elif auth_req == "singlefactorauthentication":
+            single_factor_logins += 1
+            single_factor_users[upn] += 1
+        else:
+            # Fallback: check authenticationDetails for any non-password method
+            found_mfa = False
+            for ad in (s.get("authenticationDetails") or []):
+                am = ad.get("authenticationMethod", "")
+                if am and am.lower() not in ("password", "previously satisfied", ""):
                     methods_used[am] += 1
                     found_mfa = True
-            if not found_mfa:
-                no_mfa_logins += 1
-        client_app = s.get("clientAppUsed", "")
-        if client_app and client_app.lower() in ("exchange activesync", "other clients", "authenticated smtp",
-                                                   "pop", "imap", "exchange online powershell"):
+            if found_mfa:
+                mfa_logins += 1
+            else:
+                single_factor_logins += 1
+                single_factor_users[upn] += 1
+        # Legacy protocol check
+        client_app = (s.get("clientAppUsed") or "").lower()
+        if client_app in ("exchange activesync", "other clients", "authenticated smtp",
+                          "pop", "imap", "exchange online powershell"):
             legacy_logins += 1
+            legacy_users.add(upn)
 
-    findings.append(Finding(16, "INFO", f"Analyzed {total} recent sign-in log entries.",
-                            evidence=f"Methods seen: {dict(methods_used)}"))
-    if no_mfa_logins > 0:
-        pct = (no_mfa_logins / total) * 100
+    findings.append(Finding(16, "INFO",
+                            f"Analyzed {total} successful sign-in log entries. {mfa_logins} used MFA, {single_factor_logins} used single-factor (password only).",
+                            evidence=f"MFA methods observed: {dict(methods_used) if methods_used else 'none'}. "
+                                     f"Source field: authenticationRequirement from each sign-in record."))
+    if single_factor_logins > 0:
+        pct = (single_factor_logins / total) * 100
         sev = "CRITICAL" if pct > 50 else "HIGH" if pct > 20 else "MEDIUM"
+        # Build account list sorted by frequency
+        sorted_users = sorted(single_factor_users.items(), key=lambda x: -x[1])
+        user_list = "; ".join(f"{upn} ({cnt} sign-ins)" for upn, cnt in sorted_users)
         findings.append(Finding(16, sev,
-                                f"{no_mfa_logins} out of {total} sign-ins ({pct:.0f}%) used password only with no MFA challenge. This is what attackers actually see when they steal credentials.",
-                                evidence=f"no_mfa_logins = {no_mfa_logins}, total = {total}, percentage = {pct:.1f}%",
-                                rec="Investigate why MFA is not being triggered. Check CA policy coverage and legacy auth."))
+                                f"{single_factor_logins} out of {total} successful sign-ins ({pct:.0f}%) were single-factor (password only, no MFA challenge). "
+                                f"This proves these accounts are not being prompted for MFA in practice.",
+                                target=user_list,
+                                evidence=f"authenticationRequirement = singleFactorAuthentication for {single_factor_logins} of {total} sign-ins ({pct:.1f}%). "
+                                         f"{len(single_factor_users)} unique account(s) affected.",
+                                rec="Investigate why MFA is not being triggered for these accounts. Check Conditional Access policy coverage, exclusions, and trusted locations."))
+    if mfa_logins > 0:
+        findings.append(Finding(16, "INFO",
+                                f"{mfa_logins} sign-ins ({(mfa_logins/total)*100:.0f}%) successfully used MFA. Methods observed: {', '.join(methods_used.keys()) if methods_used else 'details not recorded'}.",
+                                evidence=f"authenticationRequirement = multiFactorAuthentication for {mfa_logins} sign-ins"))
     if legacy_logins > 0:
+        legacy_list = "; ".join(sorted(legacy_users))
         findings.append(Finding(16, "HIGH",
                                 f"{legacy_logins} sign-in(s) used legacy protocols (POP, IMAP, SMTP, etc.) which cannot perform MFA.",
-                                evidence=f"legacy_logins = {legacy_logins}",
+                                target=legacy_list,
+                                evidence=f"clientAppUsed matched a legacy protocol for {legacy_logins} sign-ins from {len(legacy_users)} account(s).",
                                 rec="Block legacy authentication protocols via Conditional Access."))
     return findings
 
@@ -899,13 +945,24 @@ def print_findings(all_findings, conclusions, verbose):
         for f in non_info:
             color = sev_color(f.sev)
             print(f"  {color}[{f.sev}]{C.RST} {f.finding}")
-            if f.target and verbose:
-                print(f"    Affected: {f.target}")
+            if f.target:
+                # Truncate long account lists for console readability
+                display_target = f.target
+                if len(display_target) > 200:
+                    display_target = display_target[:200] + "... (see CSV/TXT for full list)"
+                if verbose:
+                    print(f"    Affected: {display_target}")
+                else:
+                    print(f"    Affected: {display_target}")
             if verbose and f.evidence:
                 print(f"    Evidence: {f.evidence}")
+        # Always show INFO findings so sections never appear blank
         for f in info:
-            if verbose:
-                print(f"  {C.GRN}[INFO]{C.RST} {f.finding}")
+            print(f"  {C.GRN}[INFO]{C.RST} {f.finding}")
+            if verbose and f.evidence:
+                print(f"    Evidence: {f.evidence}")
+        if not sec_findings:
+            print(f"  {C.GRN}[INFO]{C.RST} No findings for this section.")
         print()
 
     if conclusions:
