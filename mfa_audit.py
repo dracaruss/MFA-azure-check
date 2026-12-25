@@ -241,17 +241,7 @@ def fetch_all(verbose, skip_signins):
         d["signins"] = []
     else:
         print("  Fetching recent sign-in logs (this may take a moment) ...")
-        # Explicitly request MFA-related fields via $select so Graph API does not strip them
-        signin_fields = ",".join([
-            "id","createdDateTime","userPrincipalName","appDisplayName",
-            "clientAppUsed","status","authenticationRequirement",
-            "appliedConditionalAccessPolicies","authenticationDetails",
-            "mfaDetail","authenticationMethodsUsed"
-        ])
-        d["signins"] = graph(
-            f"/auditLogs/signIns?$top=500&$orderby=createdDateTime desc&$select={signin_fields}",
-            verbose, max_pages=10
-        ) or []
+        d["signins"] = graph("/auditLogs/signIns?$top=500&$orderby=createdDateTime desc", verbose, max_pages=10) or []
         print(f"  Retrieved {len(d['signins'])} sign-in log entries.")
 
     print(f"\n{C.BLD}[ Phase 1 complete ]{C.RST}\n")
