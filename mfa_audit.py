@@ -3,701 +3,994 @@
 mfa_audit.py  —  Entra ID MFA Configuration Auditor
 Author: Russell (Thrive Offensive Security)
 
-Five read-only Graph API checks in one pass:
-  1. User MFA gap analysis (members vs guests vs disabled)
-  2. Conditional Access policy review (state, exclusions, auth controls)
-  3. Admin MFA method inventory (strong vs weak methods)
-  4. Cross-tenant MFA trust (B2B guest MFA acceptance)
-  5. Sign-in log ground truth (actual auth methods on recent logins)
-
-Requirements:
-  - Azure CLI authenticated: az login
-  - Graph permissions: User.Read.All, Policy.Read.All,
-    UserAuthenticationMethod.Read.All, AuditLog.Read.All
-
-Usage:
-  python3 mfa_audit.py
-  python3 mfa_audit.py -v -o ./client_results
-  python3 mfa_audit.py --skip-signins --no-color
+Comprehensive MFA audit across 16 check categories.
+Requires: Azure CLI logged in with appropriate Graph API permissions.
+Outputs: single CSV + single TXT report.
 """
 
-import argparse
-import csv
-import json
-import os
-import subprocess
-import sys
-from datetime import datetime
+import subprocess, json, sys, os, csv, argparse, re
+from datetime import datetime, timezone
+from collections import defaultdict
 
-
-# ── Colors ────────────────────────────────────────────────────────────────────
-
+# ───────────────────────────────────────────────────────────────
+# Color helpers
+# ───────────────────────────────────────────────────────────────
 class C:
-    R = "\033[91m"; G = "\033[92m"; Y = "\033[93m"; B = "\033[94m"
-    M = "\033[95m"; CY = "\033[96m"; BD = "\033[1m"; DM = "\033[2m"
-    X = "\033[0m"
-
+    _on = True
+    RED = "\033[91m"; YEL = "\033[93m"; GRN = "\033[92m"
+    CYN = "\033[96m"; MAG = "\033[95m"; BLD = "\033[1m"
+    RST = "\033[0m"
     @classmethod
     def off(cls):
-        for attr in ("R", "G", "Y", "B", "M", "CY", "BD", "DM", "X"):
-            setattr(cls, attr, "")
+        for a in ("RED","YEL","GRN","CYN","MAG","BLD","RST"):
+            setattr(cls, a, "")
+        cls._on = False
 
+def sev_color(s):
+    return {
+        "CRITICAL": C.RED, "HIGH": C.RED, "MEDIUM": C.YEL,
+        "LOW": C.CYN, "INFO": C.GRN
+    }.get(s, "")
 
-WEAK_METHODS = {"sms", "email", "mobilePhone", "voiceCall"}
-STRONG_METHODS = {
-    "fido2SecurityKey", "microsoftAuthenticatorPasswordless",
-    "windowsHelloForBusiness", "passKeyDeviceBound",
+# ───────────────────────────────────────────────────────────────
+# Section metadata  (number → (title, one-liner, api endpoint))
+# ───────────────────────────────────────────────────────────────
+SECTIONS = {
+    1:  ("SECURITY DEFAULTS (TENANT-WIDE MFA TOGGLE)",
+         "Checks whether the tenant has Security Defaults turned on, which forces MFA for every user and overrides all other MFA settings.",
+         "GET /policies/identitySecurityDefaultsEnforcementPolicy"),
+    2:  ("USER MFA REGISTRATION STATUS",
+         "Pulls every user's MFA registration status to find accounts that have zero MFA methods enrolled.",
+         "GET /reports/authenticationMethods/userRegistrationDetails"),
+    3:  ("LEGACY PER-USER MFA STATE (ENABLED / ENFORCED / DISABLED)",
+         "Checks the older per-user MFA setting for each admin account, which can be enabled, enforced, or disabled independently of Conditional Access.",
+         "GET /users/{id}/authentication/requirements (beta)"),
+    4:  ("TENANT AUTHENTICATION METHODS POLICY",
+         "Lists which MFA methods (Authenticator, FIDO2, SMS, email, etc.) the tenant has turned on or off globally.",
+         "GET /policies/authenticationMethodsPolicy"),
+    5:  ("AUTHENTICATOR APP PUSH SETTINGS (NUMBER MATCHING)",
+         "Checks whether the Microsoft Authenticator app requires number matching on push notifications, which prevents MFA push-spam attacks.",
+         "GET /policies/authenticationMethodsPolicy/authenticationMethodConfigurations/MicrosoftAuthenticator"),
+    6:  ("MFA ENFORCEMENT RULES (CONDITIONAL ACCESS POLICIES)",
+         "Pulls every Conditional Access policy and checks which ones require MFA, what users or groups they exclude, and what authentication strength they demand.",
+         "GET /identity/conditionalAccess/policies"),
+    7:  ("TRUSTED NETWORKS THAT BYPASS MFA (NAMED LOCATIONS)",
+         "Lists Named Locations (trusted IP ranges or countries) that Conditional Access policies may use to skip MFA when users connect from those networks.",
+         "GET /identity/conditionalAccess/namedLocations"),
+    8:  ("LEGACY PROTOCOL BLOCKING (POP, IMAP, SMTP)",
+         "Checks whether any Conditional Access policy blocks legacy authentication protocols like POP3, IMAP, and SMTP, which cannot perform MFA.",
+         "Analyzed from Conditional Access policies"),
+    9:  ("ADMINISTRATOR MFA METHOD STRENGTH",
+         "For every account that holds a privileged admin role, lists exactly which MFA methods they have registered and classifies each as strong, medium, or weak.",
+         "GET /directoryRoles, /users/{id}/authentication/methods"),
+    10: ("RISK-BASED CONDITIONAL ACCESS TRIGGERS",
+         "Checks whether any Conditional Access policies trigger MFA based on sign-in risk (suspicious login) or user risk (compromised account).",
+         "Analyzed from Conditional Access policies"),
+    11: ("SESSION TIMEOUT AND SIGN-IN FREQUENCY",
+         "Checks whether Conditional Access policies enforce session timeouts or sign-in frequency limits, which force users to re-authenticate periodically.",
+         "Analyzed from Conditional Access policies"),
+    12: ("CROSS-TENANT ACCESS AND GUEST MFA TRUST (B2B)",
+         "Checks whether the tenant trusts MFA claims from external organizations for guest users, which means guests may never be challenged for MFA by this tenant.",
+         "GET /policies/crossTenantAccessPolicy/default"),
+    13: ("EMERGENCY ACCESS (BREAK-GLASS) ACCOUNT DETECTION",
+         "Identifies any accounts that are excluded from every MFA-enforcing Conditional Access policy, which makes them break-glass accounts or policy gaps.",
+         "Cross-referenced from CA policies and user list"),
+    14: ("TEMPORARY ACCESS PASS (TAP) POLICY",
+         "Checks whether Temporary Access Passes are enabled, how long they last, and whether they can be reused, since TAPs bypass normal MFA.",
+         "GET /policies/authenticationMethodsPolicy/authenticationMethodConfigurations/TemporaryAccessPass"),
+    15: ("SELF-SERVICE PASSWORD RESET (SSPR) METHOD STRENGTH",
+         "Checks SSPR settings to see how many methods are required and whether weak methods like security questions or SMS are allowed for password resets.",
+         "GET /policies/authenticationMethodsPolicy (SSPR section)"),
+    16: ("SIGN-IN LOG GROUND TRUTH (ACTUAL MFA USAGE)",
+         "Pulls recent sign-in logs to see what authentication methods users actually used, so you can compare policy intent against real-world behavior.",
+         "GET /auditLogs/signIns"),
 }
 
-
-# ── Graph API helper ─────────────────────────────────────────────────────────
-
-def graph_get(uri, paginate=True):
-    """Call az rest against Microsoft Graph, following @odata.nextLink when
-    paginate is True.  Returns (data_or_list, error_string)."""
-    items = []
-    cur = uri
-    while cur:
+# ───────────────────────────────────────────────────────────────
+# Graph API helpers
+# ───────────────────────────────────────────────────────────────
+def graph(endpoint, verbose=False):
+    url = endpoint if endpoint.startswith("http") else f"https://graph.microsoft.com/v1.0{endpoint}"
+    results = []
+    while url:
+        if verbose:
+            print(f"  {C.CYN}GET{C.RST} {url}")
         try:
-            proc = subprocess.run(
-                ["az", "rest", "--method", "GET", "--uri", cur, "--output", "json"],
-                capture_output=True, text=True, timeout=120,
+            r = subprocess.run(
+                ["az", "rest", "--method", "GET", "--url", url,
+                 "--headers", "ConsistencyLevel=eventual"],
+                capture_output=True, text=True, timeout=60
             )
-        except FileNotFoundError:
-            return None, "az CLI not found — install it and run 'az login'"
-        except subprocess.TimeoutExpired:
-            return None, "request timed out (120 s)"
-
-        if proc.returncode != 0:
-            msg = proc.stderr.strip().splitlines()
-            for ln in msg:
-                if any(k in ln for k in ("403", "Forbidden", "Authorization_RequestDenied")):
-                    return None, "permission denied — check Graph API permissions"
-                if any(k in ln for k in ("401", "Unauthorized")):
-                    return None, "not authenticated — run 'az login'"
-            return None, (msg[0] if msg else "unknown az rest error")[:300]
-
-        try:
-            body = json.loads(proc.stdout)
-        except json.JSONDecodeError:
-            return None, "invalid JSON in response"
-
-        if "error" in body:
-            return None, body["error"].get("message", "Graph API error")
-
-        if "value" in body:
-            items.extend(body["value"])
-            cur = body.get("@odata.nextLink") if paginate else None
+            if r.returncode != 0:
+                err = r.stderr.strip()
+                if verbose:
+                    print(f"  {C.YEL}Warning:{C.RST} {err[:200]}")
+                return results if results else None
+            data = json.loads(r.stdout)
+        except Exception as e:
+            if verbose:
+                print(f"  {C.YEL}Error:{C.RST} {e}")
+            return results if results else None
+        if "value" in data:
+            results.extend(data["value"])
+            url = data.get("@odata.nextLink")
         else:
-            return body, None          # single-object endpoint
+            return data  # single-object response
+    return results
 
-    return items, None
-
-
-# ── Tenant banner ─────────────────────────────────────────────────────────────
-
-def tenant_banner():
-    """Print and return tenant context from the current az session."""
+def graph_beta(endpoint, verbose=False):
+    url = f"https://graph.microsoft.com/beta{endpoint}"
+    if verbose:
+        print(f"  {C.CYN}GET (beta){C.RST} {url}")
     try:
-        proc = subprocess.run(
-            ["az", "account", "show", "--output", "json"],
-            capture_output=True, text=True, timeout=15,
+        r = subprocess.run(
+            ["az", "rest", "--method", "GET", "--url", url],
+            capture_output=True, text=True, timeout=30
         )
-        if proc.returncode == 0:
-            acct = json.loads(proc.stdout)
-            tid = acct.get("tenantId", "?")
-            name = acct.get("name", "?")
-            user = acct.get("user", {}).get("name", "?")
-            print(f"  {C.DM}Tenant:  {tid}{C.X}")
-            print(f"  {C.DM}Account: {name}  ({user}){C.X}")
-            return tid, name
-    except Exception:
-        pass
-    return "unknown", "unknown"
-
-
-# ── 0  Security Defaults ─────────────────────────────────────────────────────
-
-def check_security_defaults():
-    data, err = graph_get(
-        "https://graph.microsoft.com/v1.0/policies/"
-        "identitySecurityDefaultsEnforcementPolicy",
-        paginate=False,
-    )
-    if err:
+        if r.returncode != 0:
+            return None
+        return json.loads(r.stdout)
+    except:
         return None
-    return data.get("isEnabled", False)
 
+# ───────────────────────────────────────────────────────────────
+# Method strength classification
+# ───────────────────────────────────────────────────────────────
+METHOD_MAP = {
+    "#microsoft.graph.fido2AuthenticationMethod":          ("FIDO2 Security Key",    "STRONG"),
+    "#microsoft.graph.windowsHelloForBusinessAuthenticationMethod": ("Windows Hello", "STRONG"),
+    "#microsoft.graph.microsoftAuthenticatorAuthenticationMethod":  ("Authenticator App", "MEDIUM"),
+    "#microsoft.graph.softwareOathAuthenticationMethod":   ("TOTP App",              "MEDIUM"),
+    "#microsoft.graph.phoneAuthenticationMethod":          ("SMS / Voice Call",      "WEAK"),
+    "#microsoft.graph.emailAuthenticationMethod":          ("Email OTP",             "WEAK"),
+    "#microsoft.graph.temporaryAccessPassAuthenticationMethod": ("Temporary Access Pass", "WEAK"),
+    "#microsoft.graph.passwordAuthenticationMethod":       ("Password Only",         "NONE"),
+}
 
-# ── 1  User MFA gaps ─────────────────────────────────────────────────────────
+def classify_method(odata_type):
+    return METHOD_MAP.get(odata_type, (odata_type.split(".")[-1], "UNKNOWN"))
 
-def audit_users(verbose):
-    print(f"\n{C.BD}{C.CY}[1/5] User MFA Gap Analysis{C.X}")
+# ───────────────────────────────────────────────────────────────
+# Finding data class
+# ───────────────────────────────────────────────────────────────
+class Finding:
+    def __init__(self, sec, sev, finding, target="", evidence="", rec=""):
+        self.sec = sec
+        self.sev = sev
+        self.finding = finding
+        self.target = target
+        self.evidence = evidence
+        self.rec = rec
 
-    users_raw, err = graph_get(
-        "https://graph.microsoft.com/v1.0/users"
-        "?$select=id,userPrincipalName,displayName,userType,accountEnabled"
-        "&$top=999"
-    )
-    if err:
-        print(f"  {C.R}FAIL{C.X}  Users: {err}")
-        return None, {}
+# ───────────────────────────────────────────────────────────────
+# Phase 1: Collect all data
+# ───────────────────────────────────────────────────────────────
+def fetch_all(verbose, skip_signins):
+    d = {}
+    print(f"\n{C.BLD}[ Phase 1 ] Collecting data from Microsoft Graph API ...{C.RST}\n")
 
-    mfa_raw, err2 = graph_get(
-        "https://graph.microsoft.com/v1.0/reports/authenticationMethods/"
-        "userRegistrationDetails?$top=999"
-    )
-    if err2:
-        print(f"  {C.R}FAIL{C.X}  MFA registration: {err2}")
-        return None, {}
+    print("  Fetching security defaults policy ...")
+    d["sec_defaults"] = graph("/policies/identitySecurityDefaultsEnforcementPolicy", verbose)
 
-    users = {u["id"]: u for u in users_raw}
-    mfa_map = {m["id"]: m for m in mfa_raw}
+    print("  Fetching user registration details ...")
+    d["reg"] = graph("/reports/authenticationMethods/userRegistrationDetails", verbose)
 
-    gaps = []
-    guests = []
-    disabled_n = 0
-    with_mfa = 0
-    total_members = 0
+    print("  Fetching all users ...")
+    d["users"] = graph("/users?$select=id,displayName,userPrincipalName,accountEnabled,userType&$top=999", verbose)
 
-    for uid, u in users.items():
-        upn = u.get("userPrincipalName", "")
-        guest = u.get("userType") == "Guest" or "#EXT#" in upn
-        enabled = u.get("accountEnabled", False)
+    print("  Fetching Conditional Access policies ...")
+    d["ca"] = graph("/identity/conditionalAccess/policies", verbose)
 
-        if guest:
-            mi = mfa_map.get(uid, {})
-            guests.append(dict(
-                upn=upn, enabled=enabled,
-                display_name=u.get("displayName", ""),
-                mfa_capable=mi.get("isMfaCapable", "N/A"),
-            ))
-            continue
+    print("  Fetching named locations ...")
+    d["locations"] = graph("/identity/conditionalAccess/namedLocations", verbose)
 
-        if not enabled:
-            disabled_n += 1
-            continue
+    print("  Fetching authentication methods policy ...")
+    d["auth_policy"] = graph("/policies/authenticationMethodsPolicy", verbose)
 
-        total_members += 1
-        mi = mfa_map.get(uid, {})
+    print("  Fetching Authenticator configuration ...")
+    d["authenticator_cfg"] = graph("/policies/authenticationMethodsPolicy/authenticationMethodConfigurations/MicrosoftAuthenticator", verbose)
 
-        if not mi.get("isMfaCapable", False):
-            gaps.append(dict(
-                upn=upn, is_admin=mi.get("isAdmin", False),
-                display_name=u.get("displayName", ""),
-                methods=mi.get("methodsRegistered", []),
-            ))
+    print("  Fetching Temporary Access Pass configuration ...")
+    d["tap_cfg"] = graph("/policies/authenticationMethodsPolicy/authenticationMethodConfigurations/TemporaryAccessPass", verbose)
+
+    print("  Fetching cross-tenant access policy ...")
+    d["cross_tenant"] = graph("/policies/crossTenantAccessPolicy/default", verbose)
+
+    print("  Fetching privileged directory roles ...")
+    roles = graph("/directoryRoles?$select=id,displayName", verbose) or []
+    admin_ids = {}  # user_id -> set of role names
+    for role in roles:
+        members = graph(f"/directoryRoles/{role['id']}/members?$select=id,displayName,userPrincipalName", verbose) or []
+        for m in members:
+            uid = m.get("id","")
+            admin_ids.setdefault(uid, {"name": m.get("displayName",""), "upn": m.get("userPrincipalName",""), "roles": set()})
+            admin_ids[uid]["roles"].add(role.get("displayName",""))
+    d["admin_ids"] = admin_ids
+
+    # Admin auth methods
+    print(f"  Fetching MFA methods for {len(admin_ids)} admin accounts ...")
+    admin_methods = {}
+    for uid, info in admin_ids.items():
+        methods = graph(f"/users/{uid}/authentication/methods", verbose)
+        admin_methods[uid] = methods if isinstance(methods, list) else []
+    d["admin_methods"] = admin_methods
+
+    # Per-user MFA state (beta) for admins only
+    print("  Checking per-user MFA state for admin accounts (beta endpoint) ...")
+    per_user = {}
+    for uid, info in admin_ids.items():
+        result = graph_beta(f"/users/{uid}/authentication/requirements", verbose)
+        if result and isinstance(result, dict):
+            per_user[uid] = result.get("perUserMfaState", "unknown")
         else:
-            with_mfa += 1
+            per_user[uid] = "unavailable"
+    d["per_user_mfa"] = per_user
 
-    gaps.sort(key=lambda x: (not x["is_admin"], x["upn"]))
-    admin_gaps = sum(1 for g in gaps if g["is_admin"])
-
-    if not gaps:
-        print(f"  {C.G}PASS{C.X}  All {total_members} enabled members have MFA")
+    # Sign-in logs
+    if skip_signins:
+        print("  Skipping sign-in logs (--skip-signins flag) ...")
+        d["signins"] = []
     else:
-        sev = f"{C.R}CRITICAL{C.X}" if admin_gaps else f"{C.Y}HIGH{C.X}"
-        print(f"  {sev}  {len(gaps)}/{total_members} enabled members lack MFA")
-        if admin_gaps:
-            print(f"         {C.R}{admin_gaps} are admin accounts{C.X}")
+        print("  Fetching recent sign-in logs (last 7 days, up to 500) ...")
+        d["signins"] = graph("/auditLogs/signIns?$top=500&$orderby=createdDateTime desc", verbose) or []
 
-    print(f"  {C.DM}Guests: {len(guests)}  |  Disabled: {disabled_n}{C.X}")
+    print(f"\n{C.BLD}[ Phase 1 complete ]{C.RST}\n")
+    return d
 
-    if verbose and gaps:
-        print(f"\n  {C.BD}Members without MFA:{C.X}")
-        for g in gaps:
-            flag = f" {C.R}[ADMIN]{C.X}" if g["is_admin"] else ""
-            print(f"    {g['upn']}{flag}")
+# ───────────────────────────────────────────────────────────────
+# Phase 2: Analysis functions (a01 through a16)
+# ───────────────────────────────────────────────────────────────
 
-    if verbose and guests:
-        show = guests[:25]
-        print(f"\n  {C.BD}Guest accounts (first {len(show)}):{C.X}")
-        for g in show:
-            st = f"{C.G}Enabled{C.X}" if g["enabled"] else f"{C.DM}Disabled{C.X}"
-            print(f"    {g['upn']}  [{st}]")
-        if len(guests) > 25:
-            print(f"    {C.DM}...and {len(guests) - 25} more{C.X}")
+def a01_security_defaults(d):
+    findings = []
+    sd = d.get("sec_defaults")
+    if sd is None:
+        findings.append(Finding(1, "INFO", "Could not retrieve Security Defaults policy.", evidence="API call returned no data."))
+        return findings
+    enabled = sd.get("isEnabled", False)
+    if enabled:
+        findings.append(Finding(1, "INFO", "Security Defaults are ON. MFA is enforced for all users tenant-wide. This overrides Conditional Access policies.",
+                                evidence=f"isEnabled = {enabled}"))
+    else:
+        findings.append(Finding(1, "MEDIUM", "Security Defaults are OFF. MFA enforcement depends entirely on Conditional Access policies and per-user settings.",
+                                evidence=f"isEnabled = {enabled}",
+                                rec="Confirm that Conditional Access policies adequately cover all users. If not, consider enabling Security Defaults."))
+    return findings
 
-    return dict(
-        gaps=gaps, guests=guests, disabled=disabled_n,
-        total_members=total_members, with_mfa=with_mfa,
-    ), users
-
-
-# ── 2  Conditional Access policies ───────────────────────────────────────────
-
-def audit_ca(verbose, users_by_id):
-    print(f"\n{C.BD}{C.CY}[2/5] Conditional Access Policy Review{C.X}")
-
-    policies, err = graph_get(
-        "https://graph.microsoft.com/v1.0/identity/conditionalAccess/policies"
-    )
-    if err:
-        print(f"  {C.R}FAIL{C.X}  {err}")
-        return None
-
-    rows = []
-    report_only = 0
-    mfa_n = 0
-    excl_n = 0
-
-    for p in policies:
-        state = p.get("state", "unknown")
-        name = p.get("displayName", "Unnamed")
-        uc = p.get("conditions", {}).get("users", {})
-        gc = p.get("grantControls") or {}
-
-        built = gc.get("builtInControls", [])
-        strength = (gc.get("authenticationStrength") or {}).get("displayName", "")
-        has_mfa = "mfa" in built or bool(strength)
-
-        exc_uids = uc.get("excludeUsers", [])
-        exc_gids = uc.get("excludeGroups", [])
-        has_exc = bool(exc_uids) or bool(exc_gids)
-
-        # resolve excluded user GUIDs to UPNs where possible
-        exc_upns = []
-        for uid in exc_uids:
-            u = users_by_id.get(uid)
-            exc_upns.append(u["userPrincipalName"] if u else uid)
-
-        if state == "enabledForReportingButNotEnforced":
-            report_only += 1
-        if has_mfa:
-            mfa_n += 1
-        if has_exc and has_mfa:
-            excl_n += 1
-
-        rows.append(dict(
-            name=name, state=state, has_mfa=has_mfa,
-            strength=strength,
-            built_in=", ".join(built) or "none",
-            inc_users=", ".join(uc.get("includeUsers", [])) or "none",
-            inc_roles=", ".join(uc.get("includeRoles", [])) or "none",
-            exc_users_resolved=exc_upns,
-            exc_groups=exc_gids,
-            exc_users_count=len(exc_uids),
-            exc_groups_count=len(exc_gids),
-        ))
-
-    total = len(policies)
-    print(f"  {C.B}INFO{C.X}  {total} policies found, {mfa_n} enforce MFA")
-    if report_only:
-        print(f"  {C.Y}WARN{C.X}  {report_only} MFA policies in report-only (not enforcing)")
-    if excl_n:
-        print(f"  {C.Y}WARN{C.X}  {excl_n} MFA policies have user/group exclusions")
-
-    if verbose:
-        print()
-        for r in rows:
-            sc = {
-                "enabled": C.G,
-                "enabledForReportingButNotEnforced": C.Y,
-            }.get(r["state"], C.DM)
-            mfa_tag = f" {C.G}[MFA]{C.X}" if r["has_mfa"] else ""
-            st = f" (strength: {r['strength']})" if r["strength"] else ""
-            print(f"  {sc}[{r['state']}]{C.X} {r['name']}{mfa_tag}{st}")
-            if r["exc_users_resolved"]:
-                print(f"    {C.Y}Excluded users: {', '.join(r['exc_users_resolved'])}{C.X}")
-            if r["exc_groups"]:
-                print(f"    {C.Y}Excluded groups: {len(r['exc_groups'])} group(s){C.X}")
-
-    return dict(
-        policies=rows, total=total, mfa_enforcing=mfa_n,
-        report_only=report_only, with_exclusions=excl_n,
-    )
-
-
-# ── 3  Admin MFA methods ─────────────────────────────────────────────────────
-
-def audit_admin_methods(verbose):
-    print(f"\n{C.BD}{C.CY}[3/5] Admin MFA Method Inventory{C.X}")
-
-    details, err = graph_get(
-        "https://graph.microsoft.com/v1.0/reports/authenticationMethods/"
-        "userRegistrationDetails?$top=999"
-    )
-    if err:
-        print(f"  {C.R}FAIL{C.X}  {err}")
-        return None
-
-    admins = []
-    for d in details:
-        if not d.get("isAdmin"):
-            continue
-        methods = d.get("methodsRegistered", [])
-        weak = [m for m in methods if m in WEAK_METHODS]
-        strong = [m for m in methods if m in STRONG_METHODS]
-        cap = d.get("isMfaCapable", False)
-        pwl = d.get("isPasswordlessCapable", False)
-        admins.append(dict(
-            upn=d.get("userPrincipalName", ""),
-            mfa=cap, passwordless=pwl,
-            methods=methods, weak=weak, strong=strong,
-            only_weak=bool(weak) and not bool(strong) and not pwl,
-        ))
-
-    no_mfa = [a for a in admins if not a["mfa"]]
-    only_weak = [a for a in admins if a["only_weak"]]
-    has_weak = [a for a in admins if a["weak"]]
-
-    print(f"  {C.B}INFO{C.X}  {len(admins)} admin accounts")
+def a02_user_registration(d):
+    findings = []
+    reg = d.get("reg")
+    if not reg:
+        findings.append(Finding(2, "INFO", "Could not retrieve user registration details.", evidence="API returned no data."))
+        return findings
+    no_mfa = [u for u in reg if not u.get("isMfaRegistered", False)]
+    registered = [u for u in reg if u.get("isMfaRegistered", False)]
+    findings.append(Finding(2, "INFO", f"{len(registered)} out of {len(reg)} users have at least one MFA method registered.",
+                            evidence=f"Total users checked: {len(reg)}"))
     if no_mfa:
-        print(f"  {C.R}CRITICAL{C.X}  {len(no_mfa)} admins have NO MFA registered")
-    if only_weak:
-        print(f"  {C.Y}HIGH{C.X}  {len(only_weak)} admins rely solely on weak MFA (SMS/email/voice)")
-    elif has_weak:
-        print(f"  {C.Y}MEDIUM{C.X}  {len(has_weak)} admins have weak fallbacks alongside strong methods")
-    if not no_mfa and not has_weak:
-        print(f"  {C.G}PASS{C.X}  All admins use strong MFA")
+        sev = "CRITICAL" if len(no_mfa) > 10 else "HIGH"
+        sample = ", ".join(u.get("userPrincipalName","?") for u in no_mfa[:10])
+        findings.append(Finding(2, sev,
+                                f"{len(no_mfa)} user(s) have NO MFA methods registered at all. These accounts rely on password only.",
+                                target=f"First 10: {sample}" if len(no_mfa) > 10 else sample,
+                                evidence=f"isMfaRegistered = false for {len(no_mfa)} accounts",
+                                rec="Enroll these users in MFA immediately or enforce registration via Conditional Access."))
+    return findings
 
-    if verbose and admins:
-        print()
-        for a in admins:
-            mt = f"{C.G}MFA{C.X}" if a["mfa"] else f"{C.R}NO MFA{C.X}"
-            pl = f" {C.G}Passwordless{C.X}" if a["passwordless"] else ""
-            ms = ", ".join(a["methods"]) or "none"
-            wk = f" {C.Y}[weak: {', '.join(a['weak'])}]{C.X}" if a["weak"] else ""
-            print(f"  {a['upn']}  [{mt}]{pl}")
-            print(f"    Methods: {ms}{wk}")
+def a03_per_user_mfa(d):
+    findings = []
+    per_user = d.get("per_user_mfa", {})
+    admin_ids = d.get("admin_ids", {})
+    if not per_user:
+        findings.append(Finding(3, "INFO", "Could not check per-user MFA state (beta endpoint may be unavailable).", evidence="No data returned."))
+        return findings
+    disabled = []
+    for uid, state in per_user.items():
+        if state in ("disabled", "unknown", "unavailable"):
+            info = admin_ids.get(uid, {})
+            disabled.append(f"{info.get('upn','?')} (state: {state})")
+    if disabled:
+        findings.append(Finding(3, "HIGH",
+                                f"{len(disabled)} admin account(s) have per-user MFA set to disabled or unknown. If Conditional Access does not cover them, they have no MFA.",
+                                target="; ".join(disabled[:10]),
+                                evidence="perUserMfaState != enforced",
+                                rec="Set per-user MFA to 'enforced' for all admin accounts, or confirm Conditional Access covers them."))
+    enforced = [uid for uid, s in per_user.items() if s == "enforced"]
+    if enforced:
+        findings.append(Finding(3, "INFO", f"{len(enforced)} admin account(s) have per-user MFA explicitly enforced.", evidence="perUserMfaState = enforced"))
+    return findings
 
-    return dict(
-        admins=admins, total=len(admins),
-        no_mfa=len(no_mfa), only_weak=len(only_weak),
-        has_weak=len(has_weak),
-    )
+def a04_auth_methods_policy(d):
+    findings = []
+    pol = d.get("auth_policy")
+    if pol is None:
+        findings.append(Finding(4, "INFO", "Could not retrieve authentication methods policy.", evidence="API returned no data."))
+        return findings
+    configs = pol.get("authenticationMethodConfigurations", [])
+    enabled_methods = []
+    weak_enabled = []
+    for m in configs:
+        mid = m.get("id", "")
+        state = m.get("state", "disabled")
+        if state == "enabled":
+            enabled_methods.append(mid)
+            if mid.lower() in ("sms", "email", "voice"):
+                weak_enabled.append(mid)
+    findings.append(Finding(4, "INFO", f"The tenant has {len(enabled_methods)} authentication methods enabled globally.",
+                            evidence=", ".join(enabled_methods) if enabled_methods else "None"))
+    if weak_enabled:
+        findings.append(Finding(4, "MEDIUM",
+                                f"Weak authentication methods are enabled tenant-wide: {', '.join(weak_enabled)}. These can be intercepted via SIM-swap or email compromise.",
+                                evidence=f"state = enabled for {', '.join(weak_enabled)}",
+                                rec="Disable SMS, email, and voice methods if possible, or restrict them to non-admin users."))
+    return findings
 
-
-# ── 4  Cross-tenant trust ────────────────────────────────────────────────────
-
-def audit_cross_tenant(verbose):
-    print(f"\n{C.BD}{C.CY}[4/5] Cross-Tenant MFA Trust (B2B Guests){C.X}")
-
-    data, err = graph_get(
-        "https://graph.microsoft.com/v1.0/policies/"
-        "crossTenantAccessPolicy/default",
-        paginate=False,
-    )
-    if err:
-        print(f"  {C.R}FAIL{C.X}  {err}")
-        return None
-
-    ib = data.get("inboundTrust") or {}
-    mfa_ok = ib.get("isMfaAccepted", False)
-    comp = ib.get("isCompliantDeviceAccepted", False)
-    hybrid = ib.get("isHybridAzureADJoinedDeviceAccepted", False)
-
-    if mfa_ok:
-        print(f"  {C.G}INFO{C.X}  Guest MFA from home tenants is TRUSTED")
+def a05_authenticator_push(d):
+    findings = []
+    cfg = d.get("authenticator_cfg")
+    if cfg is None:
+        findings.append(Finding(5, "INFO", "Could not retrieve Authenticator app configuration.", evidence="API returned no data."))
+        return findings
+    fc = cfg.get("featureSettings", {})
+    nm = fc.get("numberMatchingRequiredState", fc.get("displayAppInformationRequiredState", {}))
+    state = nm.get("state", "default") if isinstance(nm, dict) else "unknown"
+    if state in ("enabled", "default"):
+        findings.append(Finding(5, "INFO", "Number matching is enabled for Authenticator push notifications. This mitigates MFA push-spam (fatigue) attacks.",
+                                evidence=f"numberMatchingRequiredState = {state}"))
     else:
-        print(f"  {C.Y}WARN{C.X}  Guest MFA from home tenants is NOT trusted")
+        findings.append(Finding(5, "HIGH",
+                                "Number matching is NOT enabled for Authenticator push notifications. Users are vulnerable to MFA push-spam (fatigue) attacks where an attacker repeatedly triggers push prompts until the user approves.",
+                                evidence=f"numberMatchingRequiredState = {state}",
+                                rec="Enable number matching in the Authenticator configuration to prevent push-spam attacks."))
+    return findings
 
-    if verbose:
-        print(f"    Compliant device trusted:  {comp}")
-        print(f"    Hybrid AADJ trusted:       {hybrid}")
+def a06_conditional_access(d):
+    findings = []
+    ca = d.get("ca")
+    if ca is None:
+        findings.append(Finding(6, "INFO", "Could not retrieve Conditional Access policies.", evidence="API returned no data."))
+        return findings
+    if not ca:
+        findings.append(Finding(6, "CRITICAL", "No Conditional Access policies exist in this tenant. There are no policy-based MFA rules at all.",
+                                evidence="Zero policies returned",
+                                rec="Create Conditional Access policies to enforce MFA for all users, especially administrators."))
+        return findings
+    mfa_policies = []
+    report_only = []
+    for p in ca:
+        state = p.get("state", "disabled")
+        if state == "enabledForReportingButNotEnforced":
+            report_only.append(p.get("displayName", "?"))
+        gc = p.get("grantControls") or {}
+        builtins = gc.get("builtInControls", [])
+        auth_strength = gc.get("authenticationStrength", {})
+        if "mfa" in builtins or auth_strength:
+            if state == "enabled":
+                mfa_policies.append(p)
+    findings.append(Finding(6, "INFO", f"{len(ca)} total Conditional Access policies found. {len(mfa_policies)} are enabled and require MFA.",
+                            evidence=f"Policies: {len(ca)} total, {len(mfa_policies)} enforce MFA"))
+    if not mfa_policies:
+        findings.append(Finding(6, "CRITICAL", "No enabled Conditional Access policy requires MFA. Users may not be prompted for MFA under any condition.",
+                                evidence="Zero enabled policies with 'mfa' in builtInControls or authenticationStrength",
+                                rec="Create and enable at least one CA policy requiring MFA for all users."))
+    if report_only:
+        findings.append(Finding(6, "MEDIUM", f"{len(report_only)} policy/policies are in report-only mode (audit but not enforcing). These do not actually block or challenge users.",
+                                target=", ".join(report_only),
+                                evidence="state = enabledForReportingButNotEnforced",
+                                rec="Switch report-only policies to enabled after validation."))
+    # Check exclusions
+    for p in mfa_policies:
+        pname = p.get("displayName", "?")
+        exc_users = (p.get("conditions",{}).get("users",{}).get("excludeUsers") or [])
+        exc_groups = (p.get("conditions",{}).get("users",{}).get("excludeGroups") or [])
+        exc_roles = (p.get("conditions",{}).get("users",{}).get("excludeRoles") or [])
+        total_exc = len(exc_users) + len(exc_groups) + len(exc_roles)
+        if total_exc > 0:
+            findings.append(Finding(6, "HIGH",
+                                    f"MFA policy '{pname}' has {total_exc} exclusion(s). Excluded accounts or groups are not challenged for MFA by this policy.",
+                                    target=pname,
+                                    evidence=f"excludeUsers: {len(exc_users)}, excludeGroups: {len(exc_groups)}, excludeRoles: {len(exc_roles)}",
+                                    rec="Audit every exclusion. Remove unnecessary ones. Ensure excluded accounts have MFA through another policy."))
+    return findings
 
-    return dict(mfa_trusted=mfa_ok, compliant=comp, hybrid=hybrid)
+def a07_named_locations(d):
+    findings = []
+    locs = d.get("locations")
+    if locs is None:
+        findings.append(Finding(7, "INFO", "Could not retrieve named locations.", evidence="API returned no data."))
+        return findings
+    if not locs:
+        findings.append(Finding(7, "INFO", "No named locations (trusted networks) are configured. MFA is not being bypassed based on network location.",
+                                evidence="Zero named locations found"))
+        return findings
+    trusted = [l for l in locs if l.get("isTrusted", False)]
+    findings.append(Finding(7, "INFO", f"{len(locs)} named location(s) configured. {len(trusted)} are marked as trusted (may bypass MFA).",
+                            evidence=f"Named locations: {len(locs)}, trusted: {len(trusted)}"))
+    for l in trusted:
+        name = l.get("displayName", "?")
+        ip_ranges = l.get("ipRanges", [])
+        countries = l.get("countriesAndRegions", [])
+        detail = ""
+        if ip_ranges:
+            detail = f"IP ranges: {', '.join(r.get('cidrAddress','?') for r in ip_ranges[:5])}"
+            if len(ip_ranges) > 5:
+                detail += f" (+{len(ip_ranges)-5} more)"
+        elif countries:
+            detail = f"Countries: {', '.join(countries[:10])}"
+        findings.append(Finding(7, "MEDIUM",
+                                f"Trusted location '{name}' may allow users to skip MFA when connecting from these networks or regions.",
+                                target=name, evidence=detail,
+                                rec="Verify these trusted ranges are still valid and limited to corporate networks only."))
+    return findings
 
+def a08_legacy_auth_blocking(d):
+    findings = []
+    ca = d.get("ca") or []
+    legacy_block_found = False
+    for p in ca:
+        if p.get("state") != "enabled":
+            continue
+        conditions = p.get("conditions", {})
+        client_apps = conditions.get("clientAppTypes", [])
+        if "exchangeActiveSync" in client_apps or "other" in client_apps:
+            gc = p.get("grantControls") or {}
+            if gc.get("operator") == "OR" and "block" in gc.get("builtInControls", []):
+                legacy_block_found = True
+                findings.append(Finding(8, "INFO",
+                                        f"Policy '{p.get('displayName','?')}' blocks legacy authentication protocols.",
+                                        target=p.get("displayName","?"),
+                                        evidence=f"clientAppTypes includes legacy types, grantControls = block"))
+    if not legacy_block_found:
+        findings.append(Finding(8, "HIGH",
+                                "No Conditional Access policy blocks legacy authentication protocols (POP3, IMAP, SMTP, Exchange ActiveSync). These protocols cannot perform MFA, so an attacker with a stolen password can bypass MFA entirely.",
+                                evidence="No enabled policy with clientAppTypes=[exchangeActiveSync,other] and builtInControls=[block]",
+                                rec="Create a CA policy that blocks legacy authentication for all users."))
+    return findings
 
-# ── 5  Sign-in logs ──────────────────────────────────────────────────────────
+def a09_admin_method_strength(d):
+    findings = []
+    admin_ids = d.get("admin_ids", {})
+    admin_methods = d.get("admin_methods", {})
+    if not admin_ids:
+        findings.append(Finding(9, "INFO", "No privileged admin accounts found.", evidence="directoryRoles returned no members."))
+        return findings
+    weak_admins = []
+    no_mfa_admins = []
+    for uid, info in admin_ids.items():
+        methods = admin_methods.get(uid, [])
+        classified = []
+        for m in methods:
+            otype = m.get("@odata.type", "")
+            name, strength = classify_method(otype)
+            if strength != "NONE":
+                classified.append((name, strength))
+        strong = [c for c in classified if c[1] == "STRONG"]
+        medium = [c for c in classified if c[1] == "MEDIUM"]
+        weak = [c for c in classified if c[1] == "WEAK"]
+        roles_str = ", ".join(info["roles"])
+        if not classified or (not strong and not medium):
+            if weak:
+                weak_admins.append(f"{info['upn']} (roles: {roles_str}, methods: {', '.join(c[0] for c in weak)})")
+            else:
+                no_mfa_admins.append(f"{info['upn']} (roles: {roles_str})")
+        elif not strong and medium:
+            # medium only, no strong
+            pass  # acceptable but could note
+    if no_mfa_admins:
+        findings.append(Finding(9, "CRITICAL",
+                                f"{len(no_mfa_admins)} admin account(s) have NO MFA methods registered at all. These accounts are protected by password only.",
+                                target="; ".join(no_mfa_admins[:10]),
+                                evidence="No authentication methods other than password found",
+                                rec="Immediately enroll these admin accounts in MFA, preferably FIDO2 or Windows Hello."))
+    if weak_admins:
+        findings.append(Finding(9, "HIGH",
+                                f"{len(weak_admins)} admin account(s) rely on weak MFA methods only (SMS, email, or voice). These can be bypassed via SIM-swap, email compromise, or social engineering.",
+                                target="; ".join(weak_admins[:10]),
+                                evidence="Only WEAK-strength methods registered",
+                                rec="Upgrade these admin accounts to FIDO2 security keys or Windows Hello for Business."))
+    good = len(admin_ids) - len(no_mfa_admins) - len(weak_admins)
+    if good > 0:
+        findings.append(Finding(9, "INFO", f"{good} admin account(s) have medium or strong MFA methods registered."))
+    return findings
 
-def audit_signins(verbose):
-    print(f"\n{C.BD}{C.CY}[5/5] Sign-in Log Ground Truth{C.X}")
-
-    raw, err = graph_get(
-        "https://graph.microsoft.com/v1.0/auditLogs/signIns"
-        "?$filter=status/errorCode eq 0&$top=50",
-        paginate=False,
-    )
-    if err:
-        print(f"  {C.R}FAIL{C.X}  {err}")
-        return None
-
-    if isinstance(raw, dict):
-        raw = raw.get("value", [])
-
-    rows = []
-    single = 0
-    for s in raw:
-        req = s.get("authenticationRequirement", "")
-        dets = s.get("authenticationDetails", [])
-        meths = [d.get("authenticationMethod", "") for d in dets
-                 if d.get("authenticationMethod")]
-        if req == "singleFactorAuthentication":
-            single += 1
-        rows.append(dict(
-            upn=s.get("userPrincipalName", ""),
-            app=s.get("appDisplayName", ""),
-            requirement=req, methods=meths,
-            ts=s.get("createdDateTime", ""),
-        ))
-
-    if single == 0:
-        print(f"  {C.G}PASS{C.X}  All {len(rows)} sampled sign-ins used MFA")
+def a10_risk_based_ca(d):
+    findings = []
+    ca = d.get("ca") or []
+    sign_in_risk = False
+    user_risk = False
+    for p in ca:
+        if p.get("state") != "enabled":
+            continue
+        conds = p.get("conditions", {})
+        srl = conds.get("signInRiskLevels", [])
+        url = conds.get("userRiskLevels", [])
+        if srl:
+            sign_in_risk = True
+        if url:
+            user_risk = True
+    if sign_in_risk:
+        findings.append(Finding(10, "INFO", "At least one Conditional Access policy triggers based on sign-in risk level (suspicious login detected).",
+                                evidence="signInRiskLevels is populated in an enabled policy"))
     else:
-        print(f"  {C.Y}WARN{C.X}  {single}/{len(rows)} sign-ins were single-factor")
+        findings.append(Finding(10, "MEDIUM",
+                                "No Conditional Access policy uses sign-in risk as a trigger. The tenant does not automatically challenge suspicious logins with MFA.",
+                                evidence="No enabled policy has signInRiskLevels set",
+                                rec="Create a risk-based CA policy requiring MFA when sign-in risk is medium or high (requires Entra ID P2)."))
+    if user_risk:
+        findings.append(Finding(10, "INFO", "At least one Conditional Access policy triggers based on user risk level (compromised account detected).",
+                                evidence="userRiskLevels is populated in an enabled policy"))
+    else:
+        findings.append(Finding(10, "MEDIUM",
+                                "No Conditional Access policy uses user risk as a trigger. Compromised accounts are not automatically forced to change passwords or re-authenticate.",
+                                evidence="No enabled policy has userRiskLevels set",
+                                rec="Create a risk-based CA policy requiring password change when user risk is high (requires Entra ID P2)."))
+    return findings
 
-    if verbose:
+def a11_session_controls(d):
+    findings = []
+    ca = d.get("ca") or []
+    freq_found = False
+    persist_found = False
+    for p in ca:
+        if p.get("state") != "enabled":
+            continue
+        sc = p.get("sessionControls") or {}
+        sif = sc.get("signInFrequency") or {}
+        pb = sc.get("persistentBrowser") or {}
+        if sif.get("isEnabled"):
+            freq_found = True
+            val = sif.get("value", "?")
+            typ = sif.get("type", "?")
+            findings.append(Finding(11, "INFO",
+                                    f"Policy '{p.get('displayName','?')}' enforces sign-in frequency of {val} {typ}. Users must re-authenticate after this period.",
+                                    target=p.get("displayName","?"),
+                                    evidence=f"signInFrequency = {val} {typ}"))
+        if pb.get("isEnabled"):
+            persist_found = True
+            mode = pb.get("mode", "?")
+            if mode == "always":
+                findings.append(Finding(11, "MEDIUM",
+                                        f"Policy '{p.get('displayName','?')}' sets persistent browser to 'always', meaning sessions never expire on that browser.",
+                                        target=p.get("displayName","?"),
+                                        evidence=f"persistentBrowser.mode = always",
+                                        rec="Set persistent browser to 'never' for sensitive applications."))
+    if not freq_found:
+        findings.append(Finding(11, "LOW",
+                                "No Conditional Access policy enforces a sign-in frequency. Users may remain authenticated indefinitely without re-entering MFA.",
+                                evidence="No enabled policy has signInFrequency.isEnabled = true",
+                                rec="Consider adding sign-in frequency controls for sensitive applications or admin portals."))
+    return findings
+
+def a12_cross_tenant(d):
+    findings = []
+    ct = d.get("cross_tenant")
+    if ct is None:
+        findings.append(Finding(12, "INFO", "Could not retrieve cross-tenant access policy.", evidence="API returned no data."))
+        return findings
+    inbound = ct.get("inboundTrust", {}) or {}
+    mfa_trust = inbound.get("isMfaAccepted", False)
+    if mfa_trust:
+        findings.append(Finding(12, "MEDIUM",
+                                "The tenant trusts MFA claims from external organizations for inbound guest access. This means guests who authenticated with MFA in their home tenant will NOT be challenged for MFA again by this tenant.",
+                                evidence=f"inboundTrust.isMfaAccepted = {mfa_trust}",
+                                rec="Review whether trusting external MFA is appropriate. If the external org has weak MFA, your tenant inherits that weakness."))
+    else:
+        findings.append(Finding(12, "INFO",
+                                "The tenant does NOT trust external MFA claims. Guest users will be challenged for MFA by this tenant's policies.",
+                                evidence=f"inboundTrust.isMfaAccepted = {mfa_trust}"))
+    return findings
+
+def a13_break_glass(d):
+    findings = []
+    ca = d.get("ca") or []
+    users = d.get("users") or []
+    if not ca or not users:
+        findings.append(Finding(13, "INFO", "Insufficient data to check for break-glass accounts.", evidence="CA policies or user list unavailable."))
+        return findings
+    mfa_policies = [p for p in ca if p.get("state") == "enabled" and
+                    "mfa" in (p.get("grantControls") or {}).get("builtInControls", [])]
+    if not mfa_policies:
+        findings.append(Finding(13, "INFO", "No MFA-enforcing CA policies to check exclusions against."))
+        return findings
+    # Find users excluded from ALL mfa policies
+    enabled_users = [u for u in users if u.get("accountEnabled", False)]
+    excluded_from_all = []
+    for u in enabled_users:
+        uid = u.get("id", "")
+        excluded_count = 0
+        for p in mfa_policies:
+            exc = (p.get("conditions",{}).get("users",{}).get("excludeUsers") or [])
+            if uid in exc:
+                excluded_count += 1
+        if excluded_count == len(mfa_policies) and len(mfa_policies) > 0:
+            excluded_from_all.append(u.get("userPrincipalName", uid))
+    if excluded_from_all:
+        findings.append(Finding(13, "HIGH",
+                                f"{len(excluded_from_all)} account(s) are excluded from ALL MFA-enforcing Conditional Access policies. These are either intentional break-glass accounts or policy gaps.",
+                                target=", ".join(excluded_from_all[:10]),
+                                evidence=f"Excluded from all {len(mfa_policies)} MFA policies",
+                                rec="If these are break-glass accounts, store their credentials in a secure vault with alerting. If not, remove the exclusions."))
+    else:
+        findings.append(Finding(13, "INFO", "No accounts are excluded from all MFA-enforcing CA policies.",
+                                evidence=f"Checked {len(enabled_users)} enabled users against {len(mfa_policies)} MFA policies"))
+    return findings
+
+def a14_tap_policy(d):
+    findings = []
+    tap = d.get("tap_cfg")
+    if tap is None:
+        findings.append(Finding(14, "INFO", "Could not retrieve Temporary Access Pass configuration.", evidence="API returned no data."))
+        return findings
+    state = tap.get("state", "disabled")
+    if state != "enabled":
+        findings.append(Finding(14, "INFO", "Temporary Access Pass is disabled.", evidence=f"state = {state}"))
+        return findings
+    lifetime = tap.get("defaultLifetimeInMinutes", "?")
+    max_lifetime = tap.get("maximumLifetimeInMinutes", "?")
+    one_time = tap.get("isUsableOnce", True)
+    findings.append(Finding(14, "INFO" if one_time else "MEDIUM",
+                            f"Temporary Access Pass is enabled. Default lifetime: {lifetime} minutes, max lifetime: {max_lifetime} minutes, single-use only: {one_time}.",
+                            evidence=f"state=enabled, defaultLifetime={lifetime}min, maxLifetime={max_lifetime}min, isUsableOnce={one_time}"))
+    if not one_time:
+        findings.append(Finding(14, "MEDIUM",
+                                "Temporary Access Passes can be reused (not single-use). A leaked TAP could be used repeatedly until it expires.",
+                                evidence=f"isUsableOnce = {one_time}",
+                                rec="Set TAP to single-use and reduce the maximum lifetime."))
+    if isinstance(max_lifetime, int) and max_lifetime > 480:
+        findings.append(Finding(14, "MEDIUM",
+                                f"TAP maximum lifetime is {max_lifetime} minutes ({max_lifetime/60:.0f} hours), which is longer than a standard work day.",
+                                evidence=f"maximumLifetimeInMinutes = {max_lifetime}",
+                                rec="Reduce TAP maximum lifetime to 480 minutes (8 hours) or less."))
+    return findings
+
+def a15_sspr_methods(d):
+    findings = []
+    pol = d.get("auth_policy")
+    if pol is None:
+        findings.append(Finding(15, "INFO", "Could not retrieve authentication methods policy for SSPR analysis.", evidence="No data."))
+        return findings
+    # SSPR settings are in registrationEnforcement or the methods themselves
+    configs = pol.get("authenticationMethodConfigurations", [])
+    sspr_weak = []
+    for m in configs:
+        mid = m.get("id", "").lower()
+        state = m.get("state", "disabled")
+        if state == "enabled" and mid in ("sms", "email", "voice", "securityquestion"):
+            sspr_weak.append(mid)
+    if sspr_weak:
+        findings.append(Finding(15, "MEDIUM",
+                                f"Weak methods that can be used for self-service password reset are enabled: {', '.join(sspr_weak)}. An attacker who compromises a user's phone or email could reset their password.",
+                                evidence=f"Enabled weak SSPR methods: {', '.join(sspr_weak)}",
+                                rec="Disable security questions and restrict SSPR to Authenticator app or FIDO2 if possible."))
+    else:
+        findings.append(Finding(15, "INFO", "No obviously weak SSPR methods (SMS, email, voice, security questions) are enabled.",
+                                evidence="Checked authenticationMethodConfigurations"))
+    return findings
+
+def a16_signin_ground_truth(d):
+    findings = []
+    signins = d.get("signins") or []
+    if not signins:
+        findings.append(Finding(16, "INFO", "No sign-in logs available to analyze (skipped or no data returned).", evidence="Zero sign-in records."))
+        return findings
+    total = len(signins)
+    methods_used = defaultdict(int)
+    no_mfa_logins = 0
+    legacy_logins = 0
+    for s in signins:
+        auth_details = s.get("authenticationDetails") or []
+        mfa_detail = s.get("mfaDetail") or {}
+        auth_method = mfa_detail.get("authMethod", "")
+        if auth_method:
+            methods_used[auth_method] += 1
+        else:
+            # check authenticationDetails
+            found_mfa = False
+            for ad in auth_details:
+                am = ad.get("authenticationMethod", "")
+                if am and am.lower() not in ("password", ""):
+                    methods_used[am] += 1
+                    found_mfa = True
+            if not found_mfa:
+                no_mfa_logins += 1
+        client_app = s.get("clientAppUsed", "")
+        if client_app and client_app.lower() in ("exchange activesync", "other clients", "authenticated smtp",
+                                                   "pop", "imap", "exchange online powershell"):
+            legacy_logins += 1
+
+    findings.append(Finding(16, "INFO", f"Analyzed {total} recent sign-in log entries.",
+                            evidence=f"Methods seen: {dict(methods_used)}"))
+    if no_mfa_logins > 0:
+        pct = (no_mfa_logins / total) * 100
+        sev = "CRITICAL" if pct > 50 else "HIGH" if pct > 20 else "MEDIUM"
+        findings.append(Finding(16, sev,
+                                f"{no_mfa_logins} out of {total} sign-ins ({pct:.0f}%) used password only with no MFA challenge. This is what attackers actually see when they steal credentials.",
+                                evidence=f"no_mfa_logins = {no_mfa_logins}, total = {total}, percentage = {pct:.1f}%",
+                                rec="Investigate why MFA is not being triggered. Check CA policy coverage and legacy auth."))
+    if legacy_logins > 0:
+        findings.append(Finding(16, "HIGH",
+                                f"{legacy_logins} sign-in(s) used legacy protocols (POP, IMAP, SMTP, etc.) which cannot perform MFA.",
+                                evidence=f"legacy_logins = {legacy_logins}",
+                                rec="Block legacy authentication protocols via Conditional Access."))
+    return findings
+
+# ───────────────────────────────────────────────────────────────
+# Cross-section conclusion compiler
+# ───────────────────────────────────────────────────────────────
+def compile_conclusions(all_findings, d):
+    conclusions = []
+    sevs = {f.sev for f in all_findings}
+    # 1. No MFA registration + No CA enforcement
+    has_no_reg = any(f.sec == 2 and f.sev in ("CRITICAL","HIGH") for f in all_findings)
+    has_no_ca = any(f.sec == 6 and f.sev == "CRITICAL" and "No enabled" in f.finding for f in all_findings)
+    sd_on = False
+    sd = d.get("sec_defaults")
+    if sd and sd.get("isEnabled"):
+        sd_on = True
+    if has_no_reg and has_no_ca and not sd_on:
+        conclusions.append(Finding(0, "CRITICAL",
+            "COMBINED: Users with no MFA registered (Section 2) AND no Conditional Access policy enforcing MFA (Section 6) AND Security Defaults OFF (Section 1). "
+            "These accounts are completely unprotected. An attacker with a stolen password gets full access with no second factor.",
+            evidence="Cross-reference: Sections 1 + 2 + 6",
+            rec="This is the highest priority fix. Enable Security Defaults or create CA policies and enforce MFA registration."))
+
+    # 2. Admin accounts with weak/no MFA + legacy auth open
+    has_weak_admin = any(f.sec == 9 and f.sev in ("CRITICAL","HIGH") for f in all_findings)
+    has_legacy_open = any(f.sec == 8 and f.sev == "HIGH" for f in all_findings)
+    if has_weak_admin and has_legacy_open:
+        conclusions.append(Finding(0, "CRITICAL",
+            "COMBINED: Admin accounts with weak or no MFA (Section 9) AND legacy protocols not blocked (Section 8). "
+            "An attacker can use a stolen admin password via IMAP or POP3, completely bypassing MFA because those protocols do not support it.",
+            evidence="Cross-reference: Sections 8 + 9",
+            rec="Block legacy auth immediately and upgrade admin MFA methods to FIDO2 or Authenticator."))
+
+    # 3. No risk-based CA + no sign-in frequency
+    has_no_risk = any(f.sec == 10 and f.sev == "MEDIUM" and "sign-in risk" in f.finding for f in all_findings)
+    has_no_freq = any(f.sec == 11 and f.sev == "LOW" for f in all_findings)
+    if has_no_risk and has_no_freq:
+        conclusions.append(Finding(0, "MEDIUM",
+            "COMBINED: No risk-based Conditional Access triggers (Section 10) AND no session timeout enforcement (Section 11). "
+            "Stolen sessions remain valid indefinitely and suspicious logins do not trigger additional verification.",
+            evidence="Cross-reference: Sections 10 + 11",
+            rec="Implement risk-based CA policies (requires P2 license) and add sign-in frequency controls for admin portals."))
+
+    # 4. Guest MFA trust + no legacy block
+    has_guest_trust = any(f.sec == 12 and f.sev == "MEDIUM" for f in all_findings)
+    if has_guest_trust and has_legacy_open:
+        conclusions.append(Finding(0, "HIGH",
+            "COMBINED: Tenant trusts external MFA claims for guests (Section 12) AND legacy auth not blocked (Section 8). "
+            "A guest whose home tenant has weak MFA can access resources, and legacy protocols bypass even that.",
+            evidence="Cross-reference: Sections 8 + 12",
+            rec="Review cross-tenant trust settings and block legacy authentication."))
+
+    # 5. Password-only sign-ins observed in logs
+    has_password_only = any(f.sec == 16 and f.sev in ("CRITICAL","HIGH","MEDIUM") and "password only" in f.finding.lower() for f in all_findings)
+    if has_password_only and has_no_ca:
+        conclusions.append(Finding(0, "CRITICAL",
+            "COMBINED: Sign-in logs confirm users are authenticating with password only (Section 16) AND no CA policies enforce MFA (Section 6). "
+            "This is not theoretical. The logs prove MFA is not being used in practice.",
+            evidence="Cross-reference: Sections 6 + 16",
+            rec="Immediate action required: enforce MFA through CA policies or Security Defaults."))
+
+    return conclusions
+
+# ───────────────────────────────────────────────────────────────
+# Output: CSV
+# ───────────────────────────────────────────────────────────────
+def write_csv(all_findings, conclusions, outdir):
+    path = os.path.join(outdir, "mfa_audit_results.csv")
+    with open(path, "w", newline="", encoding="utf-8") as f:
+        w = csv.writer(f)
+        w.writerow(["Section", "What This Checks", "Severity", "Finding", "Account or Policy", "Evidence", "Recommendation"])
+        for finding in all_findings:
+            sec_info = SECTIONS.get(finding.sec, ("","",""))
+            sec_label = f"{finding.sec}. {sec_info[0]}" if finding.sec > 0 else "CROSS-SECTION CONCLUSION"
+            what = sec_info[1] if finding.sec > 0 else "Combined analysis across multiple sections"
+            w.writerow([sec_label, what, finding.sev, finding.finding, finding.target, finding.evidence, finding.rec])
+        for c in conclusions:
+            w.writerow(["CROSS-SECTION CONCLUSION", "Combined analysis across multiple sections",
+                         c.sev, c.finding, c.target, c.evidence, c.rec])
+    return path
+
+# ───────────────────────────────────────────────────────────────
+# Output: TXT report
+# ───────────────────────────────────────────────────────────────
+def write_txt(all_findings, conclusions, outdir):
+    path = os.path.join(outdir, "mfa_audit_report.txt")
+    now = datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M UTC")
+    lines = []
+    lines.append("=" * 80)
+    lines.append("ENTRA ID MFA CONFIGURATION AUDIT REPORT")
+    lines.append(f"Generated: {now}")
+    lines.append("=" * 80)
+    lines.append("")
+    lines.append("AUTHORIZATION NOTICE: This audit was performed as part of an authorized")
+    lines.append("penetration test engagement. All queries were read-only Graph API calls.")
+    lines.append("No configuration changes were made to the tenant.")
+    lines.append("")
+    lines.append("-" * 80)
+
+    # Group findings by section
+    by_sec = defaultdict(list)
+    for f in all_findings:
+        by_sec[f.sec].append(f)
+
+    for sec_num in sorted(SECTIONS.keys()):
+        title, description, api = SECTIONS[sec_num]
+        lines.append("")
+        lines.append(f"SECTION {sec_num}: {title}")
+        lines.append(f"What this checks: {description}")
+        lines.append(f"API queried: {api}")
+        lines.append("-" * 40)
+        section_findings = by_sec.get(sec_num, [])
+        if not section_findings:
+            lines.append("  No findings for this section.")
+        for f in section_findings:
+            lines.append(f"  [{f.sev}] {f.finding}")
+            if f.target:
+                lines.append(f"    Affected: {f.target}")
+            if f.evidence:
+                lines.append(f"    Evidence: {f.evidence}")
+            if f.rec:
+                lines.append(f"    Recommendation: {f.rec}")
+            lines.append("")
+        lines.append("-" * 80)
+
+    # Conclusions
+    if conclusions:
+        lines.append("")
+        lines.append("=" * 80)
+        lines.append("OVERALL ASSESSMENT: CROSS-SECTION CONCLUSIONS")
+        lines.append("The findings below combine evidence from multiple sections above to show")
+        lines.append("how individual weaknesses chain together into larger risks.")
+        lines.append("=" * 80)
+        for c in conclusions:
+            lines.append("")
+            lines.append(f"  [{c.sev}] {c.finding}")
+            if c.evidence:
+                lines.append(f"    Evidence: {c.evidence}")
+            if c.rec:
+                lines.append(f"    Recommendation: {c.rec}")
+        lines.append("")
+        lines.append("=" * 80)
+
+    # Severity summary
+    sev_counts = defaultdict(int)
+    for f in all_findings + conclusions:
+        if f.sev != "INFO":
+            sev_counts[f.sev] += 1
+    lines.append("")
+    lines.append("FINDING SEVERITY SUMMARY")
+    lines.append("-" * 40)
+    for s in ("CRITICAL", "HIGH", "MEDIUM", "LOW"):
+        if sev_counts.get(s, 0) > 0:
+            lines.append(f"  {s}: {sev_counts[s]}")
+    info_count = sum(1 for f in all_findings + conclusions if f.sev == "INFO")
+    lines.append(f"  INFO: {info_count}")
+    lines.append("")
+    lines.append("END OF REPORT")
+    lines.append("=" * 80)
+
+    with open(path, "w", encoding="utf-8") as f:
+        f.write("\n".join(lines))
+    return path
+
+# ───────────────────────────────────────────────────────────────
+# Console output
+# ───────────────────────────────────────────────────────────────
+def print_findings(all_findings, conclusions, verbose):
+    print(f"\n{C.BLD}{'='*70}{C.RST}")
+    print(f"{C.BLD}  ENTRA ID MFA CONFIGURATION AUDIT RESULTS{C.RST}")
+    print(f"{C.BLD}{'='*70}{C.RST}\n")
+
+    by_sec = defaultdict(list)
+    for f in all_findings:
+        by_sec[f.sec].append(f)
+
+    for sec_num in sorted(SECTIONS.keys()):
+        title, description, api = SECTIONS[sec_num]
+        sec_findings = by_sec.get(sec_num, [])
+        non_info = [f for f in sec_findings if f.sev != "INFO"]
+        info = [f for f in sec_findings if f.sev == "INFO"]
+        print(f"{C.BLD}Section {sec_num}: {title}{C.RST}")
+        print(f"  {C.CYN}{description}{C.RST}")
+        if verbose:
+            print(f"  API: {api}")
+        for f in non_info:
+            color = sev_color(f.sev)
+            print(f"  {color}[{f.sev}]{C.RST} {f.finding}")
+            if f.target and verbose:
+                print(f"    Affected: {f.target}")
+            if verbose and f.evidence:
+                print(f"    Evidence: {f.evidence}")
+        for f in info:
+            if verbose:
+                print(f"  {C.GRN}[INFO]{C.RST} {f.finding}")
         print()
-        for r in rows[:25]:
-            tag = (f"{C.R}SingleFactor{C.X}"
-                   if r["requirement"] == "singleFactorAuthentication"
-                   else f"{C.G}MFA{C.X}")
-            ms = ", ".join(r["methods"]) or "N/A"
-            print(f"  {r['upn']} -> {r['app']}  [{tag}]  methods: {ms}")
-        if len(rows) > 25:
-            print(f"  {C.DM}...{len(rows) - 25} more in CSV{C.X}")
 
-    return dict(signins=rows, total=len(rows), single_factor=single)
+    if conclusions:
+        print(f"{C.BLD}{'='*70}{C.RST}")
+        print(f"{C.BLD}  CROSS-SECTION CONCLUSIONS{C.RST}")
+        print(f"{C.BLD}{'='*70}{C.RST}\n")
+        for c in conclusions:
+            color = sev_color(c.sev)
+            print(f"  {color}[{c.sev}]{C.RST} {c.finding}")
+            if c.rec:
+                print(f"    {C.YEL}Recommendation:{C.RST} {c.rec}")
+            print()
 
+    # Summary bar
+    sev_counts = defaultdict(int)
+    for f in all_findings + conclusions:
+        if f.sev != "INFO":
+            sev_counts[f.sev] += 1
+    print(f"{C.BLD}{'='*70}{C.RST}")
+    summary_parts = []
+    for s in ("CRITICAL", "HIGH", "MEDIUM", "LOW"):
+        cnt = sev_counts.get(s, 0)
+        if cnt > 0:
+            color = sev_color(s)
+            summary_parts.append(f"{color}{cnt} {s}{C.RST}")
+    if summary_parts:
+        print(f"  Findings: {' | '.join(summary_parts)}")
+    else:
+        print(f"  {C.GRN}No actionable findings. MFA configuration looks solid.{C.RST}")
+    print(f"{C.BLD}{'='*70}{C.RST}\n")
 
-# ── CSV / TXT output ─────────────────────────────────────────────────────────
-
-def _csv(path, headers, dicts):
-    with open(path, "w", newline="") as f:
-        w = csv.DictWriter(f, fieldnames=headers, extrasaction="ignore")
-        w.writeheader()
-        w.writerows(dicts)
-
-
-def save(outdir, ud, ca, ad, ct, si, tenant_name):
-    os.makedirs(outdir, exist_ok=True)
-    ts = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
-    written = []
-
-    # CSV: enabled members without MFA
-    if ud and ud["gaps"]:
-        p = os.path.join(outdir, "mfa_gaps_members.csv")
-        _csv(p, ["upn", "display_name", "is_admin", "methods_registered"],
-             [dict(upn=g["upn"], display_name=g["display_name"],
-                   is_admin=g["is_admin"],
-                   methods_registered="; ".join(g["methods"]) or "none")
-              for g in ud["gaps"]])
-        written.append(p)
-
-    # CSV: guest accounts
-    if ud and ud["guests"]:
-        p = os.path.join(outdir, "guest_accounts.csv")
-        _csv(p, ["upn", "display_name", "enabled", "mfa_capable"],
-             [dict(upn=g["upn"], display_name=g["display_name"],
-                   enabled=g["enabled"], mfa_capable=g["mfa_capable"])
-              for g in ud["guests"]])
-        written.append(p)
-
-    # CSV: CA policies
-    if ca and ca["policies"]:
-        p = os.path.join(outdir, "ca_policies.csv")
-        _csv(p, ["name", "state", "enforces_mfa", "auth_strength",
-                 "built_in_controls", "include_users", "include_roles",
-                 "excluded_users", "excluded_groups_count"],
-             [dict(name=r["name"], state=r["state"], enforces_mfa=r["has_mfa"],
-                   auth_strength=r["strength"],
-                   built_in_controls=r["built_in"],
-                   include_users=r["inc_users"], include_roles=r["inc_roles"],
-                   excluded_users="; ".join(r["exc_users_resolved"]) or "none",
-                   excluded_groups_count=r["exc_groups_count"])
-              for r in ca["policies"]])
-        written.append(p)
-
-    # CSV: admin MFA methods
-    if ad and ad["admins"]:
-        p = os.path.join(outdir, "admin_mfa_methods.csv")
-        _csv(p, ["upn", "mfa_capable", "passwordless", "methods",
-                 "weak_methods", "only_weak_mfa"],
-             [dict(upn=a["upn"], mfa_capable=a["mfa"],
-                   passwordless=a["passwordless"],
-                   methods="; ".join(a["methods"]) or "none",
-                   weak_methods="; ".join(a["weak"]) or "none",
-                   only_weak_mfa=a["only_weak"])
-              for a in ad["admins"]])
-        written.append(p)
-
-    # CSV: sign-in log sample
-    if si and si["signins"]:
-        p = os.path.join(outdir, "signin_auth_methods.csv")
-        _csv(p, ["upn", "app", "auth_requirement", "methods_used", "timestamp"],
-             [dict(upn=s["upn"], app=s["app"],
-                   auth_requirement=s["requirement"],
-                   methods_used="; ".join(s["methods"]) or "N/A",
-                   timestamp=s["ts"])
-              for s in si["signins"]])
-        written.append(p)
-
-    # TXT summary report
-    p = os.path.join(outdir, "mfa_audit_summary.txt")
-    with open(p, "w") as f:
-        f.write(f"MFA AUDIT SUMMARY\n")
-        f.write(f"Tenant: {tenant_name}\n")
-        f.write(f"Generated: {ts}\n")
-        f.write(f"{'=' * 60}\n\n")
-
-        if ud:
-            ag = sum(1 for g in ud["gaps"] if g["is_admin"])
-            f.write("USER MFA GAPS\n")
-            f.write(f"  Enabled members:         {ud['total_members']}\n")
-            f.write(f"  With MFA:                {ud['with_mfa']}\n")
-            f.write(f"  WITHOUT MFA:             {len(ud['gaps'])}\n")
-            f.write(f"  Admin gaps:              {ag}\n")
-            f.write(f"  Guests:                  {len(ud['guests'])}\n")
-            f.write(f"  Disabled:                {ud['disabled']}\n\n")
-            if ud["gaps"]:
-                f.write("  ACCOUNTS WITHOUT MFA:\n")
-                for g in ud["gaps"]:
-                    fl = " [ADMIN]" if g["is_admin"] else ""
-                    f.write(f"    {g['upn']}{fl}\n")
-                f.write("\n")
-
-        if ca:
-            f.write("CONDITIONAL ACCESS POLICIES\n")
-            f.write(f"  Total:                   {ca['total']}\n")
-            f.write(f"  Enforcing MFA:           {ca['mfa_enforcing']}\n")
-            f.write(f"  Report-only:             {ca['report_only']}\n")
-            f.write(f"  With exclusions:         {ca['with_exclusions']}\n\n")
-            for r in ca["policies"]:
-                f.write(f"  [{r['state']}] {r['name']}\n")
-                if r["has_mfa"]:
-                    s = f" (strength: {r['strength']})" if r["strength"] else ""
-                    f.write(f"    MFA enforced{s}\n")
-                if r["exc_users_resolved"]:
-                    f.write(f"    Excluded users: {', '.join(r['exc_users_resolved'])}\n")
-                if r["exc_groups_count"]:
-                    f.write(f"    Excluded groups: {r['exc_groups_count']}\n")
-            f.write("\n")
-
-        if ad:
-            f.write("ADMIN MFA METHODS\n")
-            f.write(f"  Admin accounts:          {ad['total']}\n")
-            f.write(f"  Without MFA:             {ad['no_mfa']}\n")
-            f.write(f"  Weak-only MFA:           {ad['only_weak']}\n")
-            f.write(f"  Weak fallbacks:          {ad['has_weak']}\n\n")
-            for a in ad["admins"]:
-                cap = "MFA" if a["mfa"] else "NO MFA"
-                ms = ", ".join(a["methods"]) or "none"
-                wk = f"  ** weak: {', '.join(a['weak'])}" if a["weak"] else ""
-                f.write(f"  {a['upn']}  [{cap}]  methods: {ms}{wk}\n")
-            f.write("\n")
-
-        if ct:
-            trust = "Yes" if ct["mfa_trusted"] else "No"
-            f.write("CROSS-TENANT MFA TRUST\n")
-            f.write(f"  Guest MFA trusted:       {trust}\n")
-            f.write(f"  Compliant device:        {'Yes' if ct['compliant'] else 'No'}\n")
-            f.write(f"  Hybrid AADJ:             {'Yes' if ct['hybrid'] else 'No'}\n\n")
-
-        if si:
-            f.write("SIGN-IN LOG SAMPLE\n")
-            f.write(f"  Sampled:                 {si['total']}\n")
-            f.write(f"  Single-factor:           {si['single_factor']}\n")
-
-    written.append(p)
-    return written
-
-
-# ── Summary banner ───────────────────────────────────────────────────────────
-
-def print_summary(ud, ca, ad, ct, si, files):
-    bar = "=" * 56
-    print(f"\n{C.BD}{bar}{C.X}")
-    print(f"{C.BD}  MFA AUDIT SUMMARY{C.X}")
-    print(f"{C.BD}{bar}{C.X}")
-
-    if ud:
-        n = len(ud["gaps"])
-        ag = sum(1 for g in ud["gaps"] if g["is_admin"])
-        t = ud["total_members"]
-        if n == 0:
-            print(f"  {C.G}PASS{C.X}  MFA gaps:          0 / {t}")
-        else:
-            sv = C.R if ag else C.Y
-            print(f"  {sv}GAP {C.X}  MFA gaps:          {n} / {t}  (admins: {ag})")
-
-    if ca:
-        iss = ca["report_only"] + ca["with_exclusions"]
-        if iss == 0:
-            print(f"  {C.G}PASS{C.X}  CA issues:         none")
-        else:
-            print(f"  {C.Y}WARN{C.X}  CA issues:         "
-                  f"{ca['report_only']} report-only, "
-                  f"{ca['with_exclusions']} exclusions")
-
-    if ad:
-        bad = ad["no_mfa"] + ad["only_weak"]
-        if bad == 0:
-            print(f"  {C.G}PASS{C.X}  Admin methods:     all strong")
-        else:
-            print(f"  {C.R}HIGH{C.X}  Admin methods:     "
-                  f"{ad['no_mfa']} no MFA, {ad['only_weak']} weak-only")
-
-    if ct:
-        if ct["mfa_trusted"]:
-            print(f"  {C.G}INFO{C.X}  Guest trust:       accepted")
-        else:
-            print(f"  {C.Y}WARN{C.X}  Guest trust:       not accepted")
-
-    if si:
-        if si["single_factor"] == 0:
-            print(f"  {C.G}PASS{C.X}  Sign-in sample:    all MFA")
-        else:
-            print(f"  {C.Y}WARN{C.X}  Sign-in sample:    "
-                  f"{si['single_factor']}/{si['total']} single-factor")
-
-    print(f"{C.BD}{bar}{C.X}")
-    if files:
-        print(f"\n{C.BD}Output:{C.X}")
-        for fp in files:
-            print(f"  {C.CY}{fp}{C.X}")
-    print()
-
-
-# ── Main ─────────────────────────────────────────────────────────────────────
-
+# ───────────────────────────────────────────────────────────────
+# Main
+# ───────────────────────────────────────────────────────────────
 def main():
-    ap = argparse.ArgumentParser(
-        description="Entra ID MFA Configuration Auditor (read-only, via az rest)",
-        formatter_class=argparse.RawDescriptionHelpFormatter,
-        epilog="Requires: az login + Graph permissions\n"
-               "  User.Read.All, Policy.Read.All,\n"
-               "  UserAuthenticationMethod.Read.All, AuditLog.Read.All",
-    )
-    ap.add_argument("-v", "--verbose", action="store_true",
-                    help="detailed per-user/per-policy output on screen")
-    ap.add_argument("-o", "--output-dir", default="./mfa_audit_output",
-                    help="directory for CSV/TXT files (default: ./mfa_audit_output)")
-    ap.add_argument("--skip-signins", action="store_true",
-                    help="skip the sign-in log check (if AuditLog.Read.All is missing)")
-    ap.add_argument("--no-color", action="store_true",
-                    help="disable colored terminal output")
+    ap = argparse.ArgumentParser(description="Entra ID MFA Configuration Auditor")
+    ap.add_argument("-v", "--verbose", action="store_true", help="Show detailed evidence and INFO findings on screen")
+    ap.add_argument("-o", "--output-dir", default=".", help="Directory for CSV and TXT output files (default: current directory)")
+    ap.add_argument("--skip-signins", action="store_true", help="Skip sign-in log analysis (Section 16) if you lack AuditLog.Read.All")
+    ap.add_argument("--no-color", action="store_true", help="Disable colored output")
     args = ap.parse_args()
 
-    if args.no_color or not sys.stdout.isatty():
+    if args.no_color:
         C.off()
 
-    print(f"\n{C.BD}{C.M}  MFA AUDIT{C.X}  {C.DM}Entra ID MFA Configuration Auditor{C.X}")
-    print(f"{C.DM}  Read-only Graph API checks via az rest{C.X}")
-    tid, tname = tenant_banner()
-    print(f"{C.DM}  {'─' * 50}{C.X}")
+    os.makedirs(args.output_dir, exist_ok=True)
 
-    # preliminary: Security Defaults
-    sd = check_security_defaults()
-    if sd is True:
-        print(f"\n  {C.Y}NOTE{C.X}  Security Defaults is ENABLED — CA policies are overridden")
-    elif sd is False and args.verbose:
-        print(f"\n  {C.DM}Security Defaults: disabled (CA policies active){C.X}")
+    print(f"\n{C.BLD}Entra ID MFA Configuration Auditor{C.RST}")
+    print(f"{'='*40}")
+    print(f"Running 16 audit checks against Microsoft Graph API.")
+    print(f"All queries are read-only. No changes will be made.\n")
 
-    # run all five checks
-    ud, users_by_id = audit_users(args.verbose)
-    if ud is None:
-        users_by_id = {}
+    # Phase 1: collect data
+    data = fetch_all(args.verbose, args.skip_signins)
 
-    ca = audit_ca(args.verbose, users_by_id)
-    ad = audit_admin_methods(args.verbose)
-    ct = audit_cross_tenant(args.verbose)
-    si = audit_signins(args.verbose) if not args.skip_signins else None
+    # Phase 2: analyze
+    print(f"{C.BLD}[ Phase 2 ] Analyzing collected data ...{C.RST}\n")
+    analyzers = [
+        a01_security_defaults, a02_user_registration, a03_per_user_mfa,
+        a04_auth_methods_policy, a05_authenticator_push, a06_conditional_access,
+        a07_named_locations, a08_legacy_auth_blocking, a09_admin_method_strength,
+        a10_risk_based_ca, a11_session_controls, a12_cross_tenant,
+        a13_break_glass, a14_tap_policy, a15_sspr_methods, a16_signin_ground_truth,
+    ]
+    all_findings = []
+    for fn in analyzers:
+        try:
+            all_findings.extend(fn(data))
+        except Exception as e:
+            sec_num = analyzers.index(fn) + 1
+            all_findings.append(Finding(sec_num, "INFO", f"Analysis error in this section: {e}",
+                                        evidence=str(e)))
 
-    # save and summarize
-    files = save(args.output_dir, ud, ca, ad, ct, si, tname)
-    print_summary(ud, ca, ad, ct, si, files)
+    # Cross-section conclusions
+    conclusions = compile_conclusions(all_findings, data)
 
+    # Output
+    print_findings(all_findings, conclusions, args.verbose)
+
+    csv_path = write_csv(all_findings, conclusions, args.output_dir)
+    txt_path = write_txt(all_findings, conclusions, args.output_dir)
+
+    print(f"  {C.GRN}CSV saved:{C.RST} {csv_path}")
+    print(f"  {C.GRN}TXT saved:{C.RST} {txt_path}")
+    print()
 
 if __name__ == "__main__":
     main()
