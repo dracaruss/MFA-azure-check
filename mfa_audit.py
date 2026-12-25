@@ -241,7 +241,17 @@ def fetch_all(verbose, skip_signins):
         d["signins"] = []
     else:
         print("  Fetching recent sign-in logs (this may take a moment) ...")
-        d["signins"] = graph("/auditLogs/signIns?$top=500&$orderby=createdDateTime desc", verbose, max_pages=10) or []
+        # Explicitly request MFA-related fields via $select so Graph API does not strip them
+        signin_fields = ",".join([
+            "id","createdDateTime","userPrincipalName","appDisplayName",
+            "clientAppUsed","status","authenticationRequirement",
+            "appliedConditionalAccessPolicies","authenticationDetails",
+            "mfaDetail","authenticationMethodsUsed"
+        ])
+        d["signins"] = graph(
+            f"/auditLogs/signIns?$top=500&$orderby=createdDateTime desc&$select={signin_fields}",
+            verbose, max_pages=10
+        ) or []
         print(f"  Retrieved {len(d['signins'])} sign-in log entries.")
 
     print(f"\n{C.BLD}[ Phase 1 complete ]{C.RST}\n")
@@ -751,10 +761,52 @@ def a16_signin_ground_truth(d):
         val = s.get("authenticationRequirement")
         raw_auth_req_vals[str(val)] += 1
 
+    # Check if ANY MFA indicator field is populated at all
+    any_mfa_field_populated = (has_auth_req + has_ca_policies + has_auth_details + has_mfa_detail) > 0
+
     findings.append(Finding(16, "INFO",
                             f"Sign-in log field availability (sampled {sample_size} entries): {diag_str}.",
                             evidence=f"Raw authenticationRequirement values in sample: {dict(raw_auth_req_vals)}"))
 
+    # If NONE of the MFA indicator fields are populated, we cannot determine MFA usage.
+    # Report the data gap instead of producing a false "100% password-only" finding.
+    if not any_mfa_field_populated:
+        findings.append(Finding(16, "HIGH",
+                                f"Cannot determine actual MFA usage from sign-in logs. "
+                                f"The Graph API returned {total} successful sign-in entries, but NONE of the four "
+                                f"MFA indicator fields (authenticationRequirement, appliedConditionalAccessPolicies, "
+                                f"authenticationDetails, mfaDetail) contain data. This is a permissions or licensing gap, "
+                                f"not proof that MFA is absent.",
+                                evidence=f"Sampled {sample_size} entries. Fields populated: "
+                                         f"authenticationRequirement={has_auth_req}, "
+                                         f"appliedConditionalAccessPolicies={has_ca_policies}, "
+                                         f"authenticationDetails={has_auth_details}, "
+                                         f"mfaDetail={has_mfa_detail}. All zero.",
+                                rec="Verify that the account running this audit has the AuditLog.Read.All permission "
+                                    "granted (not just the role, but the actual Graph API permission consented for the "
+                                    "Azure CLI app registration). Also confirm the tenant has Azure AD P1 or P2 licensing, "
+                                    "which is required for detailed sign-in log fields. Run: az account show to check "
+                                    "the current session. If permissions are correct, try re-running az login with "
+                                    "--scope https://graph.microsoft.com/.default to force a fresh token."))
+        # Still check for legacy protocols (clientAppUsed is a basic field, usually populated)
+        legacy_logins = 0
+        legacy_users = set()
+        for s in successful:
+            client_app = (s.get("clientAppUsed") or "").lower()
+            if client_app in ("exchange activesync", "other clients", "authenticated smtp",
+                              "pop", "imap", "exchange online powershell"):
+                legacy_logins += 1
+                legacy_users.add(s.get("userPrincipalName", "unknown"))
+        if legacy_logins > 0:
+            legacy_list = "; ".join(sorted(legacy_users))
+            findings.append(Finding(16, "HIGH",
+                                    f"{legacy_logins} sign-in(s) used legacy protocols (POP, IMAP, SMTP, etc.) which cannot perform MFA.",
+                                    target=legacy_list,
+                                    evidence=f"clientAppUsed matched a legacy protocol for {legacy_logins} sign-ins from {len(legacy_users)} account(s).",
+                                    rec="Block legacy authentication protocols via Conditional Access."))
+        return findings
+
+    # MFA indicator fields ARE populated -- proceed with full analysis
     mfa_logins = 0
     single_factor_logins = 0
     single_factor_users = defaultdict(int)
