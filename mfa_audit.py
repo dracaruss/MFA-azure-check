@@ -677,6 +677,45 @@ def a15_sspr_methods(d):
                                 evidence="Checked authenticationMethodConfigurations"))
     return findings
 
+def _detect_mfa_method(s):
+    """Determine if a sign-in used MFA using multiple detection strategies.
+    Returns (used_mfa: bool, method_name: str or None, detection_source: str)."""
+
+    # Strategy 1: authenticationRequirement (best field, not always populated)
+    auth_req = (s.get("authenticationRequirement") or "").lower()
+    if auth_req == "multifactorauthentication":
+        # Try to find which method was used
+        for ad in (s.get("authenticationDetails") or []):
+            am = ad.get("authenticationMethod", "")
+            if am and am.lower() not in ("password", "previously satisfied", ""):
+                return True, am, "authenticationRequirement"
+        return True, None, "authenticationRequirement"
+    if auth_req == "singlefactorauthentication":
+        return False, None, "authenticationRequirement"
+
+    # Strategy 2: Conditional Access policy results (most reliable fallback)
+    for pol in (s.get("appliedConditionalAccessPolicies") or []):
+        result = (pol.get("result") or "").lower()
+        enforced = pol.get("enforcedGrantControls") or []
+        if result == "success" and any("mfa" in g.lower() for g in enforced):
+            return True, f"CA policy: {pol.get('displayName', '?')}", "conditionalAccessPolicy"
+
+    # Strategy 3: authenticationDetails array
+    for ad in (s.get("authenticationDetails") or []):
+        am = (ad.get("authenticationMethod") or "").lower()
+        succeeded = (ad.get("succeeded") is True) or (ad.get("authenticationStepResultDetail") or "").lower() == "mfa completed in azure ad"
+        if am and am not in ("password", "previously satisfied", "", "federated") and succeeded:
+            return True, ad.get("authenticationMethod", am), "authenticationDetails"
+
+    # Strategy 4: mfaDetail (deprecated but sometimes still populated)
+    mfa_detail = s.get("mfaDetail") or {}
+    auth_method = mfa_detail.get("authMethod", "")
+    if auth_method and auth_method.lower() not in ("", "password"):
+        return True, auth_method, "mfaDetail"
+
+    return False, None, "none"
+
+
 def a16_signin_ground_truth(d):
     findings = []
     signins = d.get("signins") or []
@@ -690,39 +729,53 @@ def a16_signin_ground_truth(d):
                                 evidence=f"Total entries: {len(signins)}, successful: 0"))
         return findings
     total = len(successful)
+
+    # Diagnostic: check which auth fields are actually populated in first 20 entries
+    sample_size = min(20, total)
+    sample = successful[:sample_size]
+    has_auth_req = sum(1 for s in sample if s.get("authenticationRequirement"))
+    has_ca_policies = sum(1 for s in sample if s.get("appliedConditionalAccessPolicies"))
+    has_auth_details = sum(1 for s in sample if s.get("authenticationDetails"))
+    has_mfa_detail = sum(1 for s in sample if (s.get("mfaDetail") or {}).get("authMethod"))
+    diag_parts = []
+    if has_auth_req: diag_parts.append(f"authenticationRequirement: {has_auth_req}/{sample_size}")
+    if has_ca_policies: diag_parts.append(f"appliedConditionalAccessPolicies: {has_ca_policies}/{sample_size}")
+    if has_auth_details: diag_parts.append(f"authenticationDetails: {has_auth_details}/{sample_size}")
+    if has_mfa_detail: diag_parts.append(f"mfaDetail: {has_mfa_detail}/{sample_size}")
+    if not diag_parts: diag_parts.append("NONE of the standard MFA indicator fields are populated")
+    diag_str = "; ".join(diag_parts)
+
+    # Also capture the raw authenticationRequirement values to debug unexpected values
+    raw_auth_req_vals = defaultdict(int)
+    for s in sample:
+        val = s.get("authenticationRequirement")
+        raw_auth_req_vals[str(val)] += 1
+
+    findings.append(Finding(16, "INFO",
+                            f"Sign-in log field availability (sampled {sample_size} entries): {diag_str}.",
+                            evidence=f"Raw authenticationRequirement values in sample: {dict(raw_auth_req_vals)}"))
+
     mfa_logins = 0
     single_factor_logins = 0
-    single_factor_users = defaultdict(int)  # upn -> count
+    single_factor_users = defaultdict(int)
+    mfa_users = defaultdict(int)
     methods_used = defaultdict(int)
+    detection_sources = defaultdict(int)
     legacy_logins = 0
     legacy_users = set()
+
     for s in successful:
         upn = s.get("userPrincipalName", "unknown")
-        # Primary check: authenticationRequirement is the definitive field
-        auth_req = (s.get("authenticationRequirement") or "").lower()
-        if auth_req == "multifactorauthentication":
+        used_mfa, method, source = _detect_mfa_method(s)
+        detection_sources[source] += 1
+        if used_mfa:
             mfa_logins += 1
-            # Record which MFA method was actually used
-            for ad in (s.get("authenticationDetails") or []):
-                am = ad.get("authenticationMethod", "")
-                if am and am.lower() not in ("password", "previously satisfied", ""):
-                    methods_used[am] += 1
-        elif auth_req == "singlefactorauthentication":
+            mfa_users[upn] += 1
+            if method:
+                methods_used[method] += 1
+        else:
             single_factor_logins += 1
             single_factor_users[upn] += 1
-        else:
-            # Fallback: check authenticationDetails for any non-password method
-            found_mfa = False
-            for ad in (s.get("authenticationDetails") or []):
-                am = ad.get("authenticationMethod", "")
-                if am and am.lower() not in ("password", "previously satisfied", ""):
-                    methods_used[am] += 1
-                    found_mfa = True
-            if found_mfa:
-                mfa_logins += 1
-            else:
-                single_factor_logins += 1
-                single_factor_users[upn] += 1
         # Legacy protocol check
         client_app = (s.get("clientAppUsed") or "").lower()
         if client_app in ("exchange activesync", "other clients", "authenticated smtp",
@@ -730,27 +783,33 @@ def a16_signin_ground_truth(d):
             legacy_logins += 1
             legacy_users.add(upn)
 
+    # Report detection method used
+    source_str = ", ".join(f"{src}: {cnt}" for src, cnt in sorted(detection_sources.items(), key=lambda x: -x[1]))
     findings.append(Finding(16, "INFO",
                             f"Analyzed {total} successful sign-in log entries. {mfa_logins} used MFA, {single_factor_logins} used single-factor (password only).",
-                            evidence=f"MFA methods observed: {dict(methods_used) if methods_used else 'none'}. "
-                                     f"Source field: authenticationRequirement from each sign-in record."))
+                            evidence=f"Detection sources used: {source_str}. "
+                                     f"MFA methods observed: {dict(methods_used) if methods_used else 'none'}."))
+
     if single_factor_logins > 0:
         pct = (single_factor_logins / total) * 100
         sev = "CRITICAL" if pct > 50 else "HIGH" if pct > 20 else "MEDIUM"
-        # Build account list sorted by frequency
         sorted_users = sorted(single_factor_users.items(), key=lambda x: -x[1])
         user_list = "; ".join(f"{upn} ({cnt} sign-ins)" for upn, cnt in sorted_users)
         findings.append(Finding(16, sev,
                                 f"{single_factor_logins} out of {total} successful sign-ins ({pct:.0f}%) were single-factor (password only, no MFA challenge). "
-                                f"This proves these accounts are not being prompted for MFA in practice.",
+                                f"This means these sign-ins completed without any second factor being presented.",
                                 target=user_list,
-                                evidence=f"authenticationRequirement = singleFactorAuthentication for {single_factor_logins} of {total} sign-ins ({pct:.1f}%). "
-                                         f"{len(single_factor_users)} unique account(s) affected.",
+                                evidence=f"Single-factor sign-ins: {single_factor_logins} of {total} ({pct:.1f}%). "
+                                         f"{len(single_factor_users)} unique account(s) affected. "
+                                         f"Detection breakdown: {source_str}.",
                                 rec="Investigate why MFA is not being triggered for these accounts. Check Conditional Access policy coverage, exclusions, and trusted locations."))
     if mfa_logins > 0:
+        sorted_mfa = sorted(mfa_users.items(), key=lambda x: -x[1])
+        mfa_list = "; ".join(f"{upn} ({cnt})" for upn, cnt in sorted_mfa)
         findings.append(Finding(16, "INFO",
                                 f"{mfa_logins} sign-ins ({(mfa_logins/total)*100:.0f}%) successfully used MFA. Methods observed: {', '.join(methods_used.keys()) if methods_used else 'details not recorded'}.",
-                                evidence=f"authenticationRequirement = multiFactorAuthentication for {mfa_logins} sign-ins"))
+                                target=mfa_list,
+                                evidence=f"MFA confirmed for {mfa_logins} sign-ins from {len(mfa_users)} account(s). Detection breakdown: {source_str}."))
     if legacy_logins > 0:
         legacy_list = "; ".join(sorted(legacy_users))
         findings.append(Finding(16, "HIGH",
