@@ -8,7 +8,7 @@ Requires: Azure CLI logged in with appropriate Graph API permissions.
 Outputs: single CSV + single TXT report.
 """
 
-VERSION = "1.1.0"
+VERSION = "1.2.0"
 
 import subprocess, json, sys, os, csv, argparse, re
 from datetime import datetime, timezone
@@ -248,10 +248,16 @@ def fetch_all(verbose, skip_signins):
     # Admin auth methods
     print(f"  Fetching MFA methods for {len(admin_ids)} admin accounts ...")
     admin_methods = {}
+    admin_methods_failed = set()
     for uid, info in admin_ids.items():
         methods = graph(f"/users/{uid}/authentication/methods", verbose)
-        admin_methods[uid] = methods if isinstance(methods, list) else []
+        if methods is None:
+            admin_methods_failed.add(uid)
+            admin_methods[uid] = []
+        else:
+            admin_methods[uid] = methods if isinstance(methods, list) else []
     d["admin_methods"] = admin_methods
+    d["admin_methods_failed"] = admin_methods_failed
 
     # Per-user MFA state (beta) for admins only
     print("  Checking per-user MFA state for admin accounts (beta endpoint) ...")
@@ -492,12 +498,33 @@ def a09_admin_method_strength(d):
     findings = []
     admin_ids = d.get("admin_ids", {})
     admin_methods = d.get("admin_methods", {})
+    admin_methods_failed = d.get("admin_methods_failed", set())
     if not admin_ids:
         findings.append(Finding(9, "INFO", "No privileged admin accounts found.", evidence="directoryRoles returned no members."))
         return findings
+
+    # Report API failures separately so they do not produce false CRITICAL findings
+    if admin_methods_failed:
+        failed_names = []
+        for uid in admin_methods_failed:
+            info = admin_ids.get(uid, {})
+            failed_names.append(f"{info.get('upn', '?')} (roles: {', '.join(info.get('roles', []))})")
+        findings.append(Finding(9, "HIGH",
+                                f"Could not read MFA methods for {len(admin_methods_failed)} admin account(s) because the Azure CLI "
+                                f"token lacks the required scope for the per-user authentication methods endpoint. "
+                                f"These accounts cannot be assessed by this tool. Verify their MFA enrollment manually in the Entra admin center.",
+                                target="; ".join(failed_names),
+                                evidence="API returned AccessDenied for /users/{id}/authentication/methods. "
+                                         "The Azure CLI app registration does not have UserAuthenticationMethod.Read.All "
+                                         "scope consented, even though the user role permits access via the portal.",
+                                rec="Check these accounts in the Entra admin center under each user's Authentication Methods page, "
+                                    "or use Connect-MgGraph with explicit scope consent to read them programmatically."))
+
     weak_admins = []
     no_mfa_admins = []
     for uid, info in admin_ids.items():
+        if uid in admin_methods_failed:
+            continue  # skip accounts where the API call failed
         methods = admin_methods.get(uid, [])
         classified = []
         for m in methods:
@@ -515,7 +542,6 @@ def a09_admin_method_strength(d):
             else:
                 no_mfa_admins.append(f"{info['upn']} (roles: {roles_str})")
         elif not strong and medium:
-            # medium only, no strong
             pass  # acceptable but could note
     if no_mfa_admins:
         findings.append(Finding(9, "CRITICAL",
@@ -529,7 +555,8 @@ def a09_admin_method_strength(d):
                                 target="; ".join(weak_admins),
                                 evidence="Only WEAK-strength methods registered",
                                 rec="Upgrade these admin accounts to FIDO2 security keys or Windows Hello for Business."))
-    good = len(admin_ids) - len(no_mfa_admins) - len(weak_admins)
+    assessed = len(admin_ids) - len(admin_methods_failed)
+    good = assessed - len(no_mfa_admins) - len(weak_admins)
     if good > 0:
         findings.append(Finding(9, "INFO", f"{good} admin account(s) have medium or strong MFA methods registered."))
     return findings
@@ -1054,8 +1081,206 @@ def write_txt(all_findings, conclusions, outdir):
     return path
 
 # ───────────────────────────────────────────────────────────────
-# Console output
+# Output: Pentest findings report (copy-paste ready)
 # ───────────────────────────────────────────────────────────────
+def _finding_title(f):
+    """Generate a short professional finding name from a Finding object."""
+    sec = f.sec
+    text = f.finding.lower()
+    if sec == 0:
+        if "no mfa registered" in text and "no conditional access" in text:
+            return "Users Completely Unprotected by MFA"
+        if "weak or no mfa" in text and "legacy" in text:
+            return "Admin Accounts Exploitable via Legacy Protocols"
+        if "no risk-based" in text and "no session" in text:
+            return "No Automated Response to Suspicious Sign-Ins"
+        if "guest" in text and "legacy" in text:
+            return "External Guest Access Weakened by Legacy Protocol Support"
+        if "password only" in text and "logs confirm" in text:
+            return "Sign-In Logs Confirm MFA Not Enforced"
+        return "Combined Cross-Section Finding"
+    titles = {
+        1: {
+            "MEDIUM": "Security Defaults Disabled",
+        },
+        2: {
+            "CRITICAL": "Users With No MFA Methods Registered",
+            "HIGH": "Users With No MFA Methods Registered",
+        },
+        3: {
+            "HIGH": "Admin Accounts With Per-User MFA Disabled",
+        },
+        4: {
+            "MEDIUM": "Weak Authentication Methods Enabled Tenant-Wide",
+        },
+        5: {
+            "HIGH": "Authenticator Push Notifications Lack Number Matching",
+        },
+        6: {
+            "CRITICAL": "No Conditional Access Policies Enforce MFA",
+            "HIGH": "MFA Policy Exclusions Leave Accounts Unprotected",
+            "MEDIUM": "Conditional Access Policies in Report-Only Mode",
+        },
+        7: {
+            "MEDIUM": "Trusted Network Locations May Bypass MFA",
+        },
+        8: {
+            "HIGH": "Legacy Authentication Protocols Not Blocked",
+        },
+        9: {
+            "CRITICAL": "Admin Accounts Have No MFA Methods Registered",
+            "HIGH": "Admin Account MFA Methods Could Not Be Verified" if "could not read" in text else "Admin Accounts Using Weak MFA Methods Only",
+        },
+        10: {
+            "MEDIUM": "No Risk-Based Conditional Access Triggers Configured",
+        },
+        11: {
+            "MEDIUM": "Persistent Browser Sessions Never Expire",
+        },
+        12: {
+            "MEDIUM": "Tenant Trusts External MFA Claims for Guest Users",
+        },
+        13: {
+            "HIGH": "Accounts Excluded From All MFA Policies",
+        },
+        14: {
+            "MEDIUM": "Temporary Access Pass Policy Weakness",
+        },
+        15: {
+            "MEDIUM": "Weak Methods Allowed for Self-Service Password Reset",
+        },
+        16: {
+            "CRITICAL": "Majority of Sign-Ins Use Password Only",
+            "HIGH": "Single-Factor Sign-Ins Detected in Logs" if "single-factor" in text or "password only" in text
+                    else ("Legacy Protocol Sign-Ins Detected" if "legacy" in text
+                    else "Sign-In Log MFA Fields Not Readable"),
+            "MEDIUM": "Single-Factor Sign-Ins Detected in Logs",
+        },
+    }
+    sec_titles = titles.get(sec, {})
+    return sec_titles.get(f.sev, f"Section {sec} Finding")
+
+
+def write_findings_report(all_findings, conclusions, outdir):
+    path = os.path.join(outdir, "mfa_findings.txt")
+    now = datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M UTC")
+    lines = []
+    lines.append("=" * 80)
+    lines.append("ENTRA ID MFA AUDIT — PENETRATION TEST FINDINGS")
+    lines.append(f"Generated: {now}")
+    lines.append(f"Tool version: {VERSION}")
+    lines.append("=" * 80)
+    lines.append("")
+    lines.append("This file contains report-ready findings from the Entra ID MFA")
+    lines.append("Configuration Audit. Each finding below can be copied directly into")
+    lines.append("a penetration test report. CRITICAL, HIGH, MEDIUM, and LOW severity")
+    lines.append("findings are included. Informational items are omitted.")
+    lines.append("See mfa_audit_report.txt for the full audit output.")
+    lines.append("")
+    lines.append("All data was collected via read-only Microsoft Graph API queries")
+    lines.append("during an authorized penetration test engagement. No configuration")
+    lines.append("changes were made to the tenant.")
+    lines.append("")
+    lines.append("-" * 80)
+
+    # Collect CRITICAL, HIGH, MEDIUM, LOW findings (skip INFO)
+    reportable = [f for f in all_findings if f.sev in ("CRITICAL", "HIGH", "MEDIUM", "LOW")]
+    reportable_conclusions = [c for c in conclusions if c.sev in ("CRITICAL", "HIGH", "MEDIUM", "LOW")]
+
+    finding_num = 0
+
+    # Individual section findings first
+    for f in reportable:
+        finding_num += 1
+        sec_info = SECTIONS.get(f.sec, ("", "", ""))
+        title = _finding_title(f)
+        api_line = sec_info[2] if f.sec > 0 else "Cross-referenced from multiple audit sections"
+
+        lines.append("")
+        lines.append(f"FINDING {finding_num}")
+        lines.append("-" * 40)
+        lines.append(f"Finding Name:     {title}")
+        lines.append(f"Severity:         {f.sev}")
+        lines.append(f"Audit Section:    {f.sec}. {sec_info[0]}" if f.sec > 0 else f"Audit Section:    Cross-Section Conclusion")
+        lines.append("")
+        lines.append(f"Description:")
+        # Wrap description nicely
+        desc = f.finding
+        lines.append(f"  {desc}")
+        lines.append("")
+        lines.append(f"Evidence:")
+        lines.append(f"  Data source: {api_line}")
+        if f.evidence:
+            lines.append(f"  {f.evidence}")
+        lines.append("")
+        if f.rec:
+            lines.append(f"Remediation:")
+            lines.append(f"  {f.rec}")
+            lines.append("")
+        if f.target:
+            lines.append(f"Affected Assets:")
+            # Split long target lists into readable lines
+            targets = f.target.split("; ")
+            for t in targets:
+                lines.append(f"  - {t}")
+            lines.append("")
+        lines.append("-" * 80)
+
+    # Cross-section conclusions
+    if reportable_conclusions:
+        lines.append("")
+        lines.append("=" * 80)
+        lines.append("COMBINED FINDINGS (CROSS-SECTION ANALYSIS)")
+        lines.append("The findings below combine evidence from multiple sections to show")
+        lines.append("how individual weaknesses chain together into larger risks.")
+        lines.append("=" * 80)
+        for c in reportable_conclusions:
+            finding_num += 1
+            title = _finding_title(c)
+            lines.append("")
+            lines.append(f"FINDING {finding_num}")
+            lines.append("-" * 40)
+            lines.append(f"Finding Name:     {title}")
+            lines.append(f"Severity:         {c.sev}")
+            lines.append(f"Audit Section:    Cross-Section Conclusion")
+            lines.append("")
+            lines.append(f"Description:")
+            lines.append(f"  {c.finding}")
+            lines.append("")
+            lines.append(f"Evidence:")
+            if c.evidence:
+                lines.append(f"  {c.evidence}")
+            lines.append("")
+            if c.rec:
+                lines.append(f"Remediation:")
+                lines.append(f"  {c.rec}")
+                lines.append("")
+            if c.target:
+                lines.append(f"Affected Assets:")
+                for t in c.target.split("; "):
+                    lines.append(f"  - {t}")
+                lines.append("")
+            lines.append("-" * 80)
+
+    # Summary
+    lines.append("")
+    lines.append("=" * 80)
+    lines.append("FINDINGS SUMMARY")
+    lines.append("=" * 80)
+    sev_counts = defaultdict(int)
+    for f in reportable + reportable_conclusions:
+        sev_counts[f.sev] += 1
+    lines.append(f"  Total reportable findings: {finding_num}")
+    for s in ("CRITICAL", "HIGH", "MEDIUM", "LOW"):
+        if sev_counts.get(s, 0) > 0:
+            lines.append(f"  {s}: {sev_counts[s]}")
+    lines.append("")
+    lines.append("END OF FINDINGS")
+    lines.append("=" * 80)
+
+    with open(path, "w", encoding="utf-8") as fh:
+        fh.write("\n".join(lines))
+    return path
 def print_findings(all_findings, conclusions, verbose):
     print(f"\n{C.BLD}{'='*70}{C.RST}")
     print(f"{C.BLD}  ENTRA ID MFA CONFIGURATION AUDIT RESULTS{C.RST}")
@@ -1176,9 +1401,11 @@ def main():
 
     csv_path = write_csv(all_findings, conclusions, args.output_dir)
     txt_path = write_txt(all_findings, conclusions, args.output_dir)
+    findings_path = write_findings_report(all_findings, conclusions, args.output_dir)
 
     print(f"  {C.GRN}CSV saved:{C.RST} {csv_path}")
     print(f"  {C.GRN}TXT saved:{C.RST} {txt_path}")
+    print(f"  {C.GRN}Findings saved:{C.RST} {findings_path}")
     print()
 
 if __name__ == "__main__":
