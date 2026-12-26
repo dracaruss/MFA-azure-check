@@ -8,7 +8,7 @@ Requires: Azure CLI logged in with appropriate Graph API permissions.
 Outputs: single CSV + single TXT report.
 """
 
-VERSION = "1.3.1"
+VERSION = "1.4.0"
 
 import subprocess, json, sys, os, csv, argparse, re
 from datetime import datetime, timezone
@@ -301,7 +301,9 @@ def a01_security_defaults(d):
     else:
         findings.append(Finding(1, "MEDIUM", "Security Defaults are OFF. MFA enforcement depends entirely on Conditional Access policies and per-user settings.",
                                 evidence=f"isEnabled = {enabled}",
-                                rec="Confirm that Conditional Access policies adequately cover all users. If not, consider enabling Security Defaults."))
+                                rec="If Conditional Access does not adequately cover all users, enable Security Defaults. "
+                                    "Portal: Entra admin center > Identity > Overview > Properties > Manage Security Defaults, toggle to Enabled. "
+                                    "CLI verify: az rest --method GET --url 'https://graph.microsoft.com/v1.0/policies/identitySecurityDefaultsEnforcementPolicy'"))
     return findings
 
 def a02_user_registration(d):
@@ -320,8 +322,14 @@ def a02_user_registration(d):
         findings.append(Finding(2, sev,
                                 f"{len(no_mfa)} user(s) have NO MFA methods registered at all. These accounts rely on password only.",
                                 target=all_upns,
-                                evidence=f"isMfaRegistered = false for {len(no_mfa)} accounts",
-                                rec="Enroll these users in MFA immediately or enforce registration via Conditional Access."))
+                                evidence=f"Graph API endpoint /reports/authenticationMethods/userRegistrationDetails shows "
+                                        f"isMfaRegistered = false for {len(no_mfa)} of {len(reg)} accounts",
+                                rec="Create a Conditional Access policy requiring MFA for all users, then direct each unregistered "
+                                    "user to https://aka.ms/mfasetup to enroll. "
+                                    "Portal: search 'Conditional Access' in the Entra admin center, then Policies > New Policy, "
+                                    "set target to All Users and Grant to Require multifactor authentication. "
+                                    "CLI verify: az rest --method GET --url "
+                                    "'https://graph.microsoft.com/v1.0/reports/authenticationMethods/userRegistrationDetails?$filter=isMfaRegistered eq false'"))
     return findings
 
 def a03_per_user_mfa(d):
@@ -342,8 +350,14 @@ def a03_per_user_mfa(d):
                                 f"In most modern tenants this is expected because Conditional Access policies handle MFA enforcement instead. "
                                 f"This is only a concern if Conditional Access does not cover these accounts.",
                                 target="; ".join(disabled),
-                                evidence="perUserMfaState != enforced",
-                                rec="Verify that Conditional Access policies require MFA for these admin accounts. If CA covers them, per-user MFA being disabled is expected and not a risk."))
+                                evidence=f"Graph API beta endpoint /users/{{id}}/authentication/requirements shows "
+                                        f"perUserMfaState != enforced for {len(disabled)} admin account(s)",
+                                rec="Verify that Conditional Access policies require MFA for these admin accounts. If CA policies "
+                                    "cover them, per-user MFA being disabled is expected and not a risk. "
+                                    "Portal: search 'Conditional Access' in the Entra admin center, then review each MFA policy's "
+                                    "target users and groups. To check per-user MFA state, search 'Per-user MFA' in the admin center. "
+                                    "CLI verify: az rest --method GET --url "
+                                    "'https://graph.microsoft.com/beta/users/{user-id}/authentication/requirements'"))
     enforced = [uid for uid, s in per_user.items() if s == "enforced"]
     if enforced:
         findings.append(Finding(3, "INFO", f"{len(enforced)} admin account(s) have per-user MFA explicitly enforced.", evidence="perUserMfaState = enforced"))
@@ -370,8 +384,13 @@ def a04_auth_methods_policy(d):
     if weak_enabled:
         findings.append(Finding(4, "MEDIUM",
                                 f"Weak authentication methods are enabled tenant-wide: {', '.join(weak_enabled)}. These can be intercepted via SIM-swap or email compromise.",
-                                evidence=f"state = enabled for {', '.join(weak_enabled)}",
-                                rec="Disable SMS, email, and voice methods if possible, or restrict them to non-admin users."))
+                                evidence=f"Graph API endpoint /policies/authenticationMethodsPolicy shows "
+                                        f"state = enabled for {', '.join(weak_enabled)}",
+                                rec="Disable SMS, email, and voice authentication methods, or restrict them to non-admin users. "
+                                    "Portal: search 'Authentication methods' in the Entra admin center, select each weak method "
+                                    "(SMS, Email, Voice), and set Enable to No or limit the target group to exclude admins. "
+                                    "CLI verify: az rest --method GET --url "
+                                    "'https://graph.microsoft.com/v1.0/policies/authenticationMethodsPolicy'"))
     return findings
 
 def a05_authenticator_push(d):
@@ -390,7 +409,11 @@ def a05_authenticator_push(d):
         findings.append(Finding(5, "HIGH",
                                 "Number matching is NOT enabled for Authenticator push notifications. Users are vulnerable to MFA push-spam (fatigue) attacks where an attacker repeatedly triggers push prompts until the user approves.",
                                 evidence=f"numberMatchingRequiredState = {state}",
-                                rec="Enable number matching in the Authenticator configuration to prevent push-spam attacks."))
+                                rec="Enable number matching to prevent MFA push-spam (fatigue) attacks. "
+                                    "Portal: search 'Microsoft Authenticator' in the Entra admin center, open the Configure tab, "
+                                    "and set Require number matching to Enabled. "
+                                    "CLI verify: az rest --method GET --url "
+                                    "'https://graph.microsoft.com/v1.0/policies/authenticationMethodsPolicy/authenticationMethodConfigurations/MicrosoftAuthenticator'"))
     return findings
 
 def a06_conditional_access(d):
@@ -402,7 +425,11 @@ def a06_conditional_access(d):
     if not ca:
         findings.append(Finding(6, "CRITICAL", "No Conditional Access policies exist in this tenant. There are no policy-based MFA rules at all.",
                                 evidence="Zero policies returned",
-                                rec="Create Conditional Access policies to enforce MFA for all users, especially administrators."))
+                                rec="Create Conditional Access policies to enforce MFA for all users, especially administrators. "
+                                    "Portal: search 'Conditional Access' in the Entra admin center, then Policies > New Policy. "
+                                    "Set Users to All Users, Grant to Require multifactor authentication, and Enable policy to On. "
+                                    "CLI verify: az rest --method GET --url "
+                                    "'https://graph.microsoft.com/v1.0/identity/conditionalAccess/policies'"))
         return findings
     mfa_policies = []
     report_only = []
@@ -421,12 +448,21 @@ def a06_conditional_access(d):
     if not mfa_policies:
         findings.append(Finding(6, "CRITICAL", "No enabled Conditional Access policy requires MFA. Users may not be prompted for MFA under any condition.",
                                 evidence="Zero enabled policies with 'mfa' in builtInControls or authenticationStrength",
-                                rec="Create and enable at least one CA policy requiring MFA for all users."))
+                                rec="Create and enable at least one Conditional Access policy requiring MFA for all users. "
+                                    "Portal: search 'Conditional Access' in the Entra admin center, then Policies > New Policy. "
+                                    "Set Users to All Users, Grant to Require multifactor authentication, and Enable policy to On. "
+                                    "CLI verify: az rest --method GET --url "
+                                    "'https://graph.microsoft.com/v1.0/identity/conditionalAccess/policies'"))
     if report_only:
         findings.append(Finding(6, "MEDIUM", f"{len(report_only)} policy/policies are in report-only mode (audit but not enforcing). These do not actually block or challenge users.",
                                 target=", ".join(report_only),
                                 evidence="state = enabledForReportingButNotEnforced",
-                                rec="Switch report-only policies to enabled after validation."))
+                                rec="Switch report-only policies to enabled after validation. "
+                                    "Portal: search 'Conditional Access' in the Entra admin center, open each report-only policy, "
+                                    "and change Enable policy from Report-only to On. "
+                                    "CLI: az rest --method PATCH --url "
+                                    "'https://graph.microsoft.com/v1.0/identity/conditionalAccess/policies/{policy-id}' "
+                                    "--body '{\"state\":\"enabled\"}'"))
     # Check exclusions
     for p in mfa_policies:
         pname = p.get("displayName", "?")
@@ -439,7 +475,13 @@ def a06_conditional_access(d):
                                     f"MFA policy '{pname}' has {total_exc} exclusion(s). Excluded accounts or groups are not challenged for MFA by this policy.",
                                     target=pname,
                                     evidence=f"excludeUsers: {len(exc_users)}, excludeGroups: {len(exc_groups)}, excludeRoles: {len(exc_roles)}",
-                                    rec="Audit every exclusion. Remove unnecessary ones. Ensure excluded accounts have MFA through another policy."))
+                                    rec="Audit every exclusion and remove unnecessary ones. Ensure any remaining excluded accounts "
+                                        "have MFA enforced through a separate policy. "
+                                        "Portal: search 'Conditional Access' in the Entra admin center, open this policy, "
+                                        "go to Users > Exclude, and review each excluded user, group, and role. "
+                                        "CLI verify: az rest --method GET --url "
+                                        "'https://graph.microsoft.com/v1.0/identity/conditionalAccess/policies/{policy-id}' "
+                                        "and inspect conditions.users.excludeUsers, excludeGroups, and excludeRoles"))
     return findings
 
 def a07_named_locations(d):
@@ -469,7 +511,12 @@ def a07_named_locations(d):
         findings.append(Finding(7, "MEDIUM",
                                 f"Trusted location '{name}' may allow users to skip MFA when connecting from these networks or regions.",
                                 target=name, evidence=detail,
-                                rec="Verify these trusted ranges are still valid and limited to corporate networks only."))
+                                rec="Verify that these trusted IP ranges and regions are still valid corporate networks. "
+                                    "Remove any ranges that are no longer in use. Users connecting from trusted locations may "
+                                    "skip MFA, so overly broad ranges weaken MFA coverage. "
+                                    "Portal: search 'Named locations' in the Entra admin center, then review each trusted location. "
+                                    "CLI verify: az rest --method GET --url "
+                                    "'https://graph.microsoft.com/v1.0/identity/conditionalAccess/namedLocations'"))
     return findings
 
 def a08_legacy_auth_blocking(d):
@@ -493,7 +540,13 @@ def a08_legacy_auth_blocking(d):
         findings.append(Finding(8, "HIGH",
                                 "No Conditional Access policy blocks legacy authentication protocols (POP3, IMAP, SMTP, Exchange ActiveSync). These protocols cannot perform MFA, so an attacker with a stolen password can bypass MFA entirely.",
                                 evidence="No enabled policy with clientAppTypes=[exchangeActiveSync,other] and builtInControls=[block]",
-                                rec="Create a CA policy that blocks legacy authentication for all users."))
+                                rec="Create a Conditional Access policy that blocks legacy authentication for all users. "
+                                    "Portal: search 'Conditional Access' in the Entra admin center, then Policies > New Policy. "
+                                    "Under Conditions > Client apps, check Exchange ActiveSync clients and Other clients. "
+                                    "Set Grant to Block access and Enable policy to On. "
+                                    "CLI verify: az rest --method GET --url "
+                                    "'https://graph.microsoft.com/v1.0/identity/conditionalAccess/policies' "
+                                    "and look for a policy with clientAppTypes containing exchangeActiveSync and builtInControls containing block"))
     return findings
 
 def a09_admin_method_strength(d):
@@ -519,8 +572,11 @@ def a09_admin_method_strength(d):
                                 evidence="API returned AccessDenied for /users/{id}/authentication/methods. "
                                          "The Azure CLI app registration does not have UserAuthenticationMethod.Read.All "
                                          "scope consented, even though the user role permits access via the portal.",
-                                rec="Check these accounts in the Entra admin center under each user's Authentication Methods page, "
-                                    "or use Connect-MgGraph with explicit scope consent to read them programmatically."))
+                                rec="Verify MFA enrollment for these accounts manually. "
+                                    "Portal: search 'Users' in the Entra admin center, select each admin account listed above, "
+                                    "then go to Authentication methods to see what methods are registered. "
+                                    "PowerShell: Connect-MgGraph -Scopes 'UserAuthenticationMethod.Read.All' then "
+                                    "Get-MgUserAuthenticationMethod -UserId '{upn}'"))
 
     weak_admins = []
     no_mfa_admins = []
@@ -550,13 +606,22 @@ def a09_admin_method_strength(d):
                                 f"{len(no_mfa_admins)} admin account(s) have NO MFA methods registered at all. These accounts are protected by password only.",
                                 target="; ".join(no_mfa_admins),
                                 evidence="No authentication methods other than password found",
-                                rec="Immediately enroll these admin accounts in MFA, preferably FIDO2 or Windows Hello."))
+                                rec="Immediately enroll these admin accounts in a phishing-resistant MFA method such as "
+                                    "FIDO2 security keys or Windows Hello for Business. "
+                                    "Portal: search 'Users' in the Entra admin center, select each admin account, "
+                                    "go to Authentication methods, and click Add authentication method to register a FIDO2 key "
+                                    "or configure Windows Hello. Direct users to https://aka.ms/mfasetup to self-register."))
     if weak_admins:
         findings.append(Finding(9, "HIGH",
                                 f"{len(weak_admins)} admin account(s) rely on weak MFA methods only (SMS, email, or voice). These can be bypassed via SIM-swap, email compromise, or social engineering.",
                                 target="; ".join(weak_admins),
                                 evidence="Only WEAK-strength methods registered",
-                                rec="Upgrade these admin accounts to FIDO2 security keys or Windows Hello for Business."))
+                                rec="Upgrade these admin accounts from weak MFA methods (SMS, email, voice) to phishing-resistant "
+                                    "methods such as FIDO2 security keys or Windows Hello for Business. "
+                                    "Portal: search 'Users' in the Entra admin center, select each admin account, "
+                                    "go to Authentication methods, remove the weak methods, and add a FIDO2 key. "
+                                    "To block weak methods for admins tenant-wide, search 'Authentication methods' in the admin center "
+                                    "and restrict SMS, Email, and Voice to exclude admin groups."))
     assessed = len(admin_ids) - len(admin_methods_failed)
     good = assessed - len(no_mfa_admins) - len(weak_admins)
     if good > 0:
@@ -585,7 +650,13 @@ def a10_risk_based_ca(d):
         findings.append(Finding(10, "MEDIUM",
                                 "No Conditional Access policy uses sign-in risk as a trigger. The tenant does not automatically challenge suspicious logins with MFA.",
                                 evidence="No enabled policy has signInRiskLevels set",
-                                rec="Create a risk-based CA policy requiring MFA when sign-in risk is medium or high (requires Entra ID P2)."))
+                                rec="Create a risk-based Conditional Access policy requiring MFA when sign-in risk is medium or high. "
+                                    "Requires Entra ID P2 licensing. "
+                                    "Portal: search 'Conditional Access' in the Entra admin center, then Policies > New Policy. "
+                                    "Under Conditions > Sign-in risk, check Medium and High. Set Grant to Require multifactor authentication. "
+                                    "CLI verify: az rest --method GET --url "
+                                    "'https://graph.microsoft.com/v1.0/identity/conditionalAccess/policies' "
+                                    "and check for policies with signInRiskLevels populated"))
     if user_risk:
         findings.append(Finding(10, "INFO", "At least one Conditional Access policy triggers based on user risk level (compromised account detected).",
                                 evidence="userRiskLevels is populated in an enabled policy"))
@@ -593,7 +664,13 @@ def a10_risk_based_ca(d):
         findings.append(Finding(10, "MEDIUM",
                                 "No Conditional Access policy uses user risk as a trigger. Compromised accounts are not automatically forced to change passwords or re-authenticate.",
                                 evidence="No enabled policy has userRiskLevels set",
-                                rec="Create a risk-based CA policy requiring password change when user risk is high (requires Entra ID P2)."))
+                                rec="Create a risk-based Conditional Access policy requiring a password change when user risk is high. "
+                                    "Requires Entra ID P2 licensing. "
+                                    "Portal: search 'Conditional Access' in the Entra admin center, then Policies > New Policy. "
+                                    "Under Conditions > User risk, check High. Set Grant to Require password change. "
+                                    "CLI verify: az rest --method GET --url "
+                                    "'https://graph.microsoft.com/v1.0/identity/conditionalAccess/policies' "
+                                    "and check for policies with userRiskLevels populated"))
     return findings
 
 def a11_session_controls(d):
@@ -623,12 +700,23 @@ def a11_session_controls(d):
                                         f"Policy '{p.get('displayName','?')}' sets persistent browser to 'always', meaning sessions never expire on that browser.",
                                         target=p.get("displayName","?"),
                                         evidence=f"persistentBrowser.mode = always",
-                                        rec="Set persistent browser to 'never' for sensitive applications."))
+                                        rec="Set persistent browser to 'never' for sensitive applications. "
+                                            "Portal: search 'Conditional Access' in the Entra admin center, open this policy, "
+                                            "go to Session > Persistent browser session, and set it to Never persistent. "
+                                            "CLI verify: az rest --method GET --url "
+                                            "'https://graph.microsoft.com/v1.0/identity/conditionalAccess/policies/{policy-id}' "
+                                            "and check sessionControls.persistentBrowser.mode"))
     if not freq_found:
         findings.append(Finding(11, "LOW",
                                 "No Conditional Access policy enforces a sign-in frequency. Users may remain authenticated indefinitely without re-entering MFA.",
                                 evidence="No enabled policy has signInFrequency.isEnabled = true",
-                                rec="Consider adding sign-in frequency controls for sensitive applications or admin portals."))
+                                rec="Add sign-in frequency controls to Conditional Access policies targeting admin portals and "
+                                    "sensitive applications, so users must re-authenticate periodically. "
+                                    "Portal: search 'Conditional Access' in the Entra admin center, edit or create a policy, "
+                                    "go to Session > Sign-in frequency, enable it, and set a value such as 4 hours. "
+                                    "CLI verify: az rest --method GET --url "
+                                    "'https://graph.microsoft.com/v1.0/identity/conditionalAccess/policies' "
+                                    "and check sessionControls.signInFrequency for each policy"))
     return findings
 
 def a12_cross_tenant(d):
@@ -643,7 +731,14 @@ def a12_cross_tenant(d):
         findings.append(Finding(12, "MEDIUM",
                                 "The tenant trusts MFA claims from external organizations for inbound guest access. This means guests who authenticated with MFA in their home tenant will NOT be challenged for MFA again by this tenant.",
                                 evidence=f"inboundTrust.isMfaAccepted = {mfa_trust}",
-                                rec="Review whether trusting external MFA is appropriate. If the external org has weak MFA, your tenant inherits that weakness."))
+                                rec="Review whether trusting external MFA claims is appropriate for your environment. If the "
+                                    "external organization has weak MFA, your tenant inherits that weakness for guest access. "
+                                    "Portal: search 'Cross-tenant access' in the Entra admin center, open Default settings, "
+                                    "then Inbound access > Trust settings, and review the Trust multifactor authentication "
+                                    "from Microsoft Entra tenants setting. "
+                                    "CLI verify: az rest --method GET --url "
+                                    "'https://graph.microsoft.com/v1.0/policies/crossTenantAccessPolicy/default' "
+                                    "and check inboundTrust.isMfaAccepted"))
     else:
         findings.append(Finding(12, "INFO",
                                 "The tenant does NOT trust external MFA claims. Guest users will be challenged for MFA by this tenant's policies.",
@@ -679,7 +774,14 @@ def a13_break_glass(d):
                                 f"{len(excluded_from_all)} account(s) are excluded from ALL MFA-enforcing Conditional Access policies. These are either intentional break-glass accounts or policy gaps.",
                                 target="; ".join(excluded_from_all),
                                 evidence=f"Excluded from all {len(mfa_policies)} MFA policies",
-                                rec="If these are break-glass accounts, store their credentials in a secure vault with alerting. If not, remove the exclusions."))
+                                rec="If these are intentional break-glass (emergency access) accounts, store their credentials "
+                                    "in a physical safe or secure vault with monitoring alerts for any sign-in activity. "
+                                    "If they are not break-glass accounts, remove the exclusions so MFA applies to them. "
+                                    "Portal: search 'Conditional Access' in the Entra admin center, open each MFA policy, "
+                                    "go to Users > Exclude, and remove the accounts that should not be excluded. "
+                                    "CLI verify: az rest --method GET --url "
+                                    "'https://graph.microsoft.com/v1.0/identity/conditionalAccess/policies/{policy-id}' "
+                                    "and check conditions.users.excludeUsers"))
     else:
         findings.append(Finding(13, "INFO", "No accounts are excluded from all MFA-enforcing CA policies.",
                                 evidence=f"Checked {len(enabled_users)} enabled users against {len(mfa_policies)} MFA policies"))
@@ -705,12 +807,22 @@ def a14_tap_policy(d):
         findings.append(Finding(14, "MEDIUM",
                                 "Temporary Access Passes can be reused (not single-use). A leaked TAP could be used repeatedly until it expires.",
                                 evidence=f"isUsableOnce = {one_time}",
-                                rec="Set TAP to single-use and reduce the maximum lifetime."))
+                                rec="Set Temporary Access Pass to single-use so each pass can only be used once. "
+                                    "Portal: search 'Temporary Access Pass' in the Entra admin center, open the Configure tab, "
+                                    "and set One-time use to Yes. "
+                                    "CLI verify: az rest --method GET --url "
+                                    "'https://graph.microsoft.com/v1.0/policies/authenticationMethodsPolicy/authenticationMethodConfigurations/TemporaryAccessPass' "
+                                    "and check isUsableOnce"))
     if isinstance(max_lifetime, int) and max_lifetime > 480:
         findings.append(Finding(14, "MEDIUM",
                                 f"TAP maximum lifetime is {max_lifetime} minutes ({max_lifetime/60:.0f} hours), which is longer than a standard work day.",
                                 evidence=f"maximumLifetimeInMinutes = {max_lifetime}",
-                                rec="Reduce TAP maximum lifetime to 480 minutes (8 hours) or less."))
+                                rec="Reduce the Temporary Access Pass maximum lifetime to 480 minutes (8 hours) or less. "
+                                    "Portal: search 'Temporary Access Pass' in the Entra admin center, open the Configure tab, "
+                                    "and reduce the Maximum lifetime setting. "
+                                    "CLI verify: az rest --method GET --url "
+                                    "'https://graph.microsoft.com/v1.0/policies/authenticationMethodsPolicy/authenticationMethodConfigurations/TemporaryAccessPass' "
+                                    "and check maximumLifetimeInMinutes"))
     return findings
 
 def a15_sspr_methods(d):
@@ -731,7 +843,14 @@ def a15_sspr_methods(d):
         findings.append(Finding(15, "MEDIUM",
                                 f"Weak methods that can be used for self-service password reset are enabled: {', '.join(sspr_weak)}. An attacker who compromises a user's phone or email could reset their password.",
                                 evidence=f"Enabled weak SSPR methods: {', '.join(sspr_weak)}",
-                                rec="Disable security questions and restrict SSPR to Authenticator app or FIDO2 if possible."))
+                                rec="Disable weak self-service password reset methods (security questions, SMS, email, voice) "
+                                    "and restrict SSPR to Authenticator app or FIDO2 keys. "
+                                    "Portal: search 'Password reset' in the Entra admin center, then Authentication methods, "
+                                    "and deselect Security Questions, Mobile phone, and Email. "
+                                    "To disable weak methods tenant-wide: search 'Authentication methods' in the admin center "
+                                    "and set SMS, Email, and Voice to Disabled. "
+                                    "CLI verify: az rest --method GET --url "
+                                    "'https://graph.microsoft.com/v1.0/policies/authenticationMethodsPolicy'"))
     else:
         findings.append(Finding(15, "INFO", "No obviously weak SSPR methods (SMS, email, voice, security questions) are enabled.",
                                 evidence="Checked authenticationMethodConfigurations"))
@@ -853,7 +972,10 @@ def a16_signin_ground_truth(d):
                                     f"{legacy_logins} sign-in(s) used legacy protocols (POP, IMAP, SMTP, etc.) which cannot perform MFA.",
                                     target=legacy_list,
                                     evidence=f"clientAppUsed matched a legacy protocol for {legacy_logins} sign-ins from {len(legacy_users)} account(s).",
-                                    rec="Block legacy authentication protocols via Conditional Access."))
+                                    rec="Block legacy authentication protocols via Conditional Access. "
+                                        "Portal: search 'Conditional Access' in the Entra admin center, then Policies > New Policy. "
+                                        "Under Conditions > Client apps, check Exchange ActiveSync clients and Other clients. "
+                                        "Set Grant to Block access and Enable policy to On."))
         return findings
 
     # MFA indicator fields ARE populated -- proceed with full analysis
@@ -904,7 +1026,14 @@ def a16_signin_ground_truth(d):
                                 evidence=f"Single-factor sign-ins: {single_factor_logins} of {total} ({pct:.1f}%). "
                                          f"{len(single_factor_users)} unique account(s) affected. "
                                          f"Detection breakdown: {source_str}.",
-                                rec="Investigate why MFA is not being triggered for these accounts. Check Conditional Access policy coverage, exclusions, and trusted locations."))
+                                rec="Investigate why MFA is not being triggered for these accounts. "
+                                    "Check Conditional Access policy coverage, exclusions, and trusted locations that may allow MFA bypass. "
+                                    "Portal: search 'Conditional Access' in the Entra admin center, review each MFA policy's target "
+                                    "users and exclusions. Also search 'Named locations' to review trusted network ranges. "
+                                    "To check a specific user's sign-in history: search 'Sign-in logs' in the admin center "
+                                    "and filter by the user's UPN to see which CA policies were applied and whether MFA was required. "
+                                    "CLI: az rest --method GET --url "
+                                    "'https://graph.microsoft.com/beta/auditLogs/signIns?$filter=userPrincipalName eq ''{upn}''&$top=10'"))
     if mfa_logins > 0:
         sorted_mfa = sorted(mfa_users.items(), key=lambda x: -x[1])
         mfa_list = "; ".join(f"{upn} ({cnt})" for upn, cnt in sorted_mfa)
@@ -918,7 +1047,10 @@ def a16_signin_ground_truth(d):
                                 f"{legacy_logins} sign-in(s) used legacy protocols (POP, IMAP, SMTP, etc.) which cannot perform MFA.",
                                 target=legacy_list,
                                 evidence=f"clientAppUsed matched a legacy protocol for {legacy_logins} sign-ins from {len(legacy_users)} account(s).",
-                                rec="Block legacy authentication protocols via Conditional Access."))
+                                rec="Block legacy authentication protocols via Conditional Access. "
+                                    "Portal: search 'Conditional Access' in the Entra admin center, then Policies > New Policy. "
+                                    "Under Conditions > Client apps, check Exchange ActiveSync clients and Other clients. "
+                                    "Set Grant to Block access and Enable policy to On."))
     return findings
 
 # ───────────────────────────────────────────────────────────────
@@ -956,13 +1088,18 @@ def compile_conclusions(all_findings, d):
     has_no_reg = any(f.sec == 2 and f.sev in ("CRITICAL","HIGH") for f in all_findings)
     has_no_ca = any(f.sec == 6 and f.sev == "CRITICAL" and "No enabled" in f.finding for f in all_findings)
     if has_no_reg and has_no_ca and not sd_on:
-        ev = f"Section 2: {_evidence_for(2, ('CRITICAL','HIGH'))} || Section 6: {_evidence_for(6, ('CRITICAL',))}"
+        ev = (f"User registration audit found: {_evidence_for(2, ('CRITICAL','HIGH'))}. "
+              f"Conditional Access policy audit found: {_evidence_for(6, ('CRITICAL',))}. "
+              f"Security Defaults: isEnabled = false.")
         conclusions.append(Finding(0, "CRITICAL",
-            "COMBINED: Users with no MFA registered (Section 2) AND no Conditional Access policy enforcing MFA (Section 6) AND Security Defaults OFF (Section 1). "
+            "COMBINED: Users with no MFA registered AND no Conditional Access policy enforcing MFA AND Security Defaults OFF. "
             "These accounts are completely unprotected. An attacker with a stolen password gets full access with no second factor.",
             target=_targets_for(2, ("CRITICAL","HIGH")),
             evidence=ev,
-            rec="This is the highest priority fix. Enable Security Defaults or create CA policies and enforce MFA registration."))
+            rec="This is the highest priority fix. Enable Security Defaults or create Conditional Access policies and enforce MFA registration. "
+                "Portal: search 'Conditional Access' in the Entra admin center to create MFA policies, "
+                "or search 'Properties' and enable Security Defaults. "
+                "Direct unregistered users to https://aka.ms/mfasetup to enroll."))
 
     # 2. Admin accounts with weak/no MFA + legacy auth open
     # Only chain if Section 9 has CONFIRMED weak/missing MFA, not just API failures
@@ -971,54 +1108,84 @@ def compile_conclusions(all_findings, d):
     has_legacy_open = any(f.sec == 8 and f.sev == "HIGH" for f in all_findings)
 
     if has_confirmed_weak_admin and has_legacy_open:
-        ev = f"Section 9: {_evidence_for(9, ('CRITICAL','HIGH'))} || Section 8: {_evidence_for(8, ('HIGH',))}"
+        ev = (f"Admin MFA enrollment audit found: {_evidence_for(9, ('CRITICAL','HIGH'))}. "
+              f"Legacy protocol blocking audit found: {_evidence_for(8, ('HIGH',))}")
         conclusions.append(Finding(0, "CRITICAL",
-            "COMBINED: Admin accounts with weak or no MFA (Section 9) AND legacy protocols not blocked (Section 8). "
+            "COMBINED: Admin accounts with weak or no MFA AND legacy protocols not blocked. "
             "An attacker can use a stolen admin password via IMAP or POP3, completely bypassing MFA because those protocols do not support it.",
             target=_targets_for(9, ("CRITICAL","HIGH")),
             evidence=ev,
-            rec="Block legacy auth immediately and upgrade admin MFA methods to FIDO2 or Authenticator."))
+            rec="Block legacy authentication immediately and upgrade admin MFA methods to FIDO2 or Authenticator. "
+                "Portal: search 'Conditional Access' in the Entra admin center to create a legacy auth block policy "
+                "(Conditions > Client apps > Exchange ActiveSync and Other clients, Grant > Block). "
+                "Then search 'Users', open each admin account, go to Authentication methods, "
+                "and register a FIDO2 key or Windows Hello."))
     elif has_unverified_admin and has_legacy_open:
-        ev = f"Section 9: Admin MFA enrollment could not be verified via the API (AccessDenied on /users/{{id}}/authentication/methods). || Section 8: {_evidence_for(8, ('HIGH',))}"
+        ev = (f"Admin MFA enrollment audit: Could not be verified via the API (AccessDenied on /users/{{id}}/authentication/methods). "
+              f"Legacy protocol blocking audit found: {_evidence_for(8, ('HIGH',))}")
         conclusions.append(Finding(0, "HIGH",
-            "COMBINED: Admin account MFA enrollment could not be verified programmatically (Section 9) AND legacy protocols are not blocked (Section 8). "
+            "COMBINED: Admin account MFA enrollment could not be verified programmatically AND legacy protocols are not blocked. "
             "If any admin account lacks strong MFA, legacy protocols like IMAP and POP3 would allow password-only access. "
             "Manual verification of admin MFA methods in the Entra admin center is required to confirm or rule out this risk.",
             target=_targets_for(9, ("HIGH",)),
             evidence=ev,
-            rec="Verify admin MFA enrollment manually in the Entra admin center, block legacy authentication protocols, and upgrade admin MFA to FIDO2 or Authenticator."))
+            rec="Verify admin MFA enrollment manually in the Entra admin center, block legacy authentication protocols, "
+                "and upgrade admin MFA to FIDO2 or Authenticator. "
+                "Portal: search 'Users' in the Entra admin center, open each admin account, "
+                "and check Authentication methods for FIDO2, Authenticator, or Windows Hello. "
+                "Then search 'Conditional Access' and create a legacy auth block policy "
+                "(Conditions > Client apps > Exchange ActiveSync and Other clients, Grant > Block)."))
 
     # 3. No risk-based CA + no sign-in frequency
     has_no_risk = any(f.sec == 10 and f.sev == "MEDIUM" and "sign-in risk" in f.finding for f in all_findings)
     has_no_freq = any(f.sec == 11 and f.sev == "LOW" for f in all_findings)
     if has_no_risk and has_no_freq:
-        ev = f"Section 10: {_evidence_for(10, ('MEDIUM',))} || Section 11: {_evidence_for(11, ('LOW',))}"
+        ev = (f"Risk-based policy audit found: {_evidence_for(10, ('MEDIUM',))}. "
+              f"Session controls audit found: {_evidence_for(11, ('LOW',))}")
         conclusions.append(Finding(0, "MEDIUM",
-            "COMBINED: No risk-based Conditional Access triggers (Section 10) AND no session timeout enforcement (Section 11). "
+            "COMBINED: No risk-based Conditional Access triggers AND no session timeout enforcement. "
             "Stolen sessions remain valid indefinitely and suspicious logins do not trigger additional verification.",
             evidence=ev,
-            rec="Implement risk-based CA policies (requires P2 license) and add sign-in frequency controls for admin portals."))
+            rec="Implement risk-based Conditional Access policies (requires Entra ID P2 license) and add sign-in frequency controls. "
+                "Portal: search 'Conditional Access' in the Entra admin center, then create a new policy. "
+                "Under Conditions > Sign-in risk, check High and Medium. Under Grant, select Require multifactor authentication. "
+                "For session controls: in a separate CA policy targeting admin roles, go to Session > Sign-in frequency "
+                "and set it to a short interval such as 4 hours. "
+                "CLI to verify existing risk policies: az rest --method GET --url "
+                "'https://graph.microsoft.com/v1.0/identity/conditionalAccess/policies'"))
 
     # 4. Guest MFA trust + no legacy block
     has_guest_trust = any(f.sec == 12 and f.sev == "MEDIUM" for f in all_findings)
     if has_guest_trust and has_legacy_open:
-        ev = f"Section 12: {_evidence_for(12, ('MEDIUM',))} || Section 8: {_evidence_for(8, ('HIGH',))}"
+        ev = (f"Cross-tenant MFA trust audit found: {_evidence_for(12, ('MEDIUM',))}. "
+              f"Legacy protocol blocking audit found: {_evidence_for(8, ('HIGH',))}")
         conclusions.append(Finding(0, "HIGH",
-            "COMBINED: Tenant trusts external MFA claims for guests (Section 12) AND legacy auth not blocked (Section 8). "
+            "COMBINED: Tenant trusts external MFA claims for guests AND legacy auth not blocked. "
             "A guest whose home tenant has weak MFA can access resources, and legacy protocols bypass even that.",
             evidence=ev,
-            rec="Review cross-tenant trust settings and block legacy authentication."))
+            rec="Review cross-tenant trust settings and block legacy authentication. "
+                "Portal: search 'Cross-tenant access settings' in the Entra admin center, then open Default settings > "
+                "Inbound access > Trust settings. Consider unchecking 'Trust multifactor authentication from Microsoft Entra tenants'. "
+                "Then search 'Conditional Access' and create a legacy auth block policy "
+                "(Conditions > Client apps > Exchange ActiveSync and Other clients, Grant > Block). "
+                "CLI to check current trust: az rest --method GET --url "
+                "'https://graph.microsoft.com/v1.0/policies/crossTenantAccessPolicy/default'"))
 
     # 5. Password-only sign-ins observed in logs
     has_password_only = any(f.sec == 16 and f.sev in ("CRITICAL","HIGH","MEDIUM") and "password only" in f.finding.lower() for f in all_findings)
     if has_password_only and has_no_ca:
-        ev = f"Section 16: {_evidence_for(16, ('CRITICAL','HIGH','MEDIUM'))} || Section 6: {_evidence_for(6, ('CRITICAL',))}"
+        ev = (f"Sign-in log analysis found: {_evidence_for(16, ('CRITICAL','HIGH','MEDIUM'))}. "
+              f"Conditional Access policy audit found: {_evidence_for(6, ('CRITICAL',))}")
         conclusions.append(Finding(0, "CRITICAL",
-            "COMBINED: Sign-in logs confirm users are authenticating with password only (Section 16) AND no CA policies enforce MFA (Section 6). "
+            "COMBINED: Sign-in logs confirm users are authenticating with password only AND no CA policies enforce MFA. "
             "This is not theoretical. The logs prove MFA is not being used in practice.",
             target=_targets_for(16, ("CRITICAL","HIGH","MEDIUM")),
             evidence=ev,
-            rec="Immediate action required: enforce MFA through CA policies or Security Defaults."))
+            rec="Immediate action required: enforce MFA through Conditional Access policies or Security Defaults. "
+                "Portal: search 'Conditional Access' in the Entra admin center and create a policy targeting All Users "
+                "with Grant > Require multifactor authentication, set to On. "
+                "Alternatively, search 'Properties' and enable Security Defaults for baseline MFA protection. "
+                "Direct all users to https://aka.ms/mfasetup to register MFA methods immediately."))
 
     return conclusions
 
