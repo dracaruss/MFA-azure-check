@@ -8,7 +8,7 @@ Requires: Azure CLI logged in with appropriate Graph API permissions.
 Outputs: single CSV + single TXT report.
 """
 
-VERSION = "1.3.0"
+VERSION = "1.3.1"
 
 import subprocess, json, sys, os, csv, argparse, re
 from datetime import datetime, timezone
@@ -1152,6 +1152,7 @@ def _finding_title(f):
         },
         3: {
             "HIGH": "Admin Accounts With Per-User MFA Disabled",
+            "MEDIUM": "Admin Accounts With Per-User MFA Disabled",
         },
         4: {
             "MEDIUM": "Weak Authentication Methods Enabled Tenant-Wide",
@@ -1179,6 +1180,7 @@ def _finding_title(f):
         },
         11: {
             "MEDIUM": "Persistent Browser Sessions Never Expire",
+            "LOW": "No Sign-In Frequency Policy Configured",
         },
         12: {
             "MEDIUM": "Tenant Trusts External MFA Claims for Guest Users",
